@@ -1,34 +1,22 @@
-# http://ros.org/doc/groovy/api/catkin/html/user_guide/supposed.html
-cmake_minimum_required(VERSION 2.8.3)
+cmake_minimum_required(VERSION 3.8)
 project(pr2_controllers_msgs)
 
-# Load catkin and all dependencies required for this package
-find_package(catkin REQUIRED COMPONENTS actionlib_msgs trajectory_msgs geometry_msgs message_generation)
+find_package(ament_cmake REQUIRED)
+find_package(rosidl_default_generators REQUIRED)
+find_package(builtin_interfaces REQUIRED)
+find_package(std_msgs REQUIRED)
+find_package(geometry_msgs REQUIRED)
+find_package(trajectory_msgs REQUIRED)
+find_package(action_msgs REQUIRED)
 
-add_message_files(
-   DIRECTORY msg
-   FILES
-   JointControllerState.msg
-   JointControllerStateArray.msg
-   JointTrajectoryControllerState.msg
-   Pr2GripperCommand.msg
-)
-add_service_files(
-   DIRECTORY srv
-   FILES QueryCalibrationState.srv QueryTrajectoryState.srv
-)
-add_action_files(
-   DIRECTORY action
-   FILES
-   JointTrajectory.action
-   PointHead.action
-   Pr2GripperCommand.action
-   SingleJointPosition.action
-)
-## Generate added messages and services with any dependencies listed here
-generate_messages( DEPENDENCIES trajectory_msgs std_msgs geometry_msgs
-   actionlib_msgs)
+file(GLOB _msgs RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} msg/*.msg)
+file(GLOB _srvs RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} srv/*.srv)
+file(GLOB _actions RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} action/*.action)
 
-catkin_package(
-    CATKIN_DEPENDS actionlib_msgs trajectory_msgs geometry_msgs message_runtime
+rosidl_generate_interfaces(${PROJECT_NAME}
+  ${_msgs} ${_srvs} ${_actions}
+  DEPENDENCIES builtin_interfaces std_msgs geometry_msgs trajectory_msgs action_msgs
 )
+
+ament_export_dependencies(rosidl_default_runtime)
+ament_package()

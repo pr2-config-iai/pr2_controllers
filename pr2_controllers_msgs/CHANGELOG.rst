@@ -2,6 +2,13 @@
 Changelog for package pr2_controllers_msgs
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+2.0.0 (unreleased)
+------------------
+* Port to ROS 2 (Jazzy): ament_cmake + rosidl, actions via action_msgs.
+* ``Header``/``time``/``duration`` are now ``std_msgs/Header``,
+  ``builtin_interfaces/Time`` and ``builtin_interfaces/Duration`` (same meaning).
+  No field renames.
+
 1.10.18 (2021-05-08)
 --------------------
 

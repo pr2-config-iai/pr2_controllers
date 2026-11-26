@@ -34,273 +34,119 @@
 /*
  * Author: Sachin Chitta and Matthew Piccoli
  */
+/* ROS 2 port of Pr2BaseController2 as a ros2_control controller. The control law is ROS 1's:
+ * a PD on each caster's steer angle and, per wheel, a P on the wheel speed plus a term for the
+ * rolling the caster's steering causes, all as efforts. Changes (see the CHANGELOG):
+ *  - joints are read from and written to ros2_control interfaces (position, velocity, effort
+ *    state; effort command) instead of pr2_mechanism_model JointStates;
+ *  - the command (geometry_msgs/Twist on ~/command, i.e. /base_controller/command) comes in
+ *    through a RealtimeBuffer instead of a mutex;
+ *  - on activation the command is zero until a new one arrives (ROS 1 kept the last one, within
+ *    the timeout), and on deactivation all efforts are set to 0;
+ *  - on activation the stored steer angles are the casters' current angles, so the casters stay
+ *    where they are until the first command (ROS 1 started from 0 and turned them to 0 or pi;
+ *    kept while the port is being tested, may go back to ROS 1's);
+ *  - activation needs <caster joint>/calibrated (exported by pr2_ros2_control) to be 1 for every
+ *    caster: ROS 1 refused to load with uncalibrated casters;
+ *  - the unused per-caster JointVelocityControllers are not created.
+ */
+#ifndef PR2_MECHANISM_CONTROLLERS__PR2_BASE_CONTROLLER2_H
+#define PR2_MECHANISM_CONTROLLERS__PR2_BASE_CONTROLLER2_H
 
-#include <ros/node_handle.h>
-#include <realtime_tools/realtime_publisher.h>
-#include <pr2_mechanism_controllers/BaseControllerState2.h>
-#include <robot_mechanism_controllers/joint_velocity_controller.h>
+#include <atomic>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <controller_interface/controller_interface.hpp>
+#include <geometry_msgs/msg/twist.hpp>
+#include <rclcpp/rclcpp.hpp>
+#include <realtime_tools/realtime_buffer.hpp>
+#include <realtime_tools/realtime_publisher.hpp>
+
 #include <pr2_mechanism_controllers/base_kinematics.h>
-#include <geometry_msgs/Twist.h>
-#include <angles/angles.h>
-#include <boost/shared_ptr.hpp>
-#include <boost/scoped_ptr.hpp>
-#include <filters/transfer_function.hpp>
+#include <pr2_mechanism_controllers/msg/base_controller_state2.hpp>
+#include <pr2_mechanism_controllers/ros1_compat.h>
 
 namespace controller
 {
-  /*! \class
-   \brief This class inherits from Controller and implements the actual controls.
-   */
-  class Pr2BaseController2: public pr2_controller_interface::Controller
+
+class Pr2BaseController2 : public controller_interface::ControllerInterface
+{
+public:
+  controller_interface::CallbackReturn on_init() override;
+  controller_interface::InterfaceConfiguration command_interface_configuration() const override;
+  controller_interface::InterfaceConfiguration state_interface_configuration() const override;
+  controller_interface::CallbackReturn on_configure(const rclcpp_lifecycle::State & previous_state) override;
+  controller_interface::CallbackReturn on_activate(const rclcpp_lifecycle::State & previous_state) override;
+  controller_interface::CallbackReturn on_deactivate(const rclcpp_lifecycle::State & previous_state) override;
+  controller_interface::return_type update(const rclcpp::Time & time, const rclcpp::Duration & period) override;
+
+  /// ROS 1 setCommand(): feedforward and velocity limits, stored for the realtime loop.
+  void setCommand(const geometry_msgs::msg::Twist & cmd_vel);
+  /// The current (ramped) velocity command.
+  geometry_msgs::msg::Twist getCommand() const { return cmd_vel_; }
+
+  BaseKinematics base_kinematics_;
+
+private:
+  struct Command
   {
-    public:
-      /*!
-       * \brief Default Constructor of the Pr2BaseController2 class
-       *
-       */
-      Pr2BaseController2();
-
-      /*!
-       * \brief Destructor of the Pr2BaseController2 class
-       *
-       */
-      ~Pr2BaseController2();
-
-      /*
-       * \brief  The starting method is called by the realtime thread just before
-       * the first call to update.  Overrides Controller.staring().
-       * @return Successful start
-       */
-      void starting();
-
-      bool init(pr2_mechanism_model::RobotState *robot, ros::NodeHandle &n);
-
-      /*
-       * \brief callback function for setting the desired velocity using a topic
-       * @param cmd_vel Velocity command of the base in m/s and rad/s
-       */
-      void setCommand(const geometry_msgs::Twist &cmd_vel);
-
-      /*!
-       * \brief Returns the current position command
-       * @return Current velocity command
-       */
-      geometry_msgs::Twist getCommand();
-
-      /*!
-       * \brief class where the robot's information is computed and stored
-       * @return BaseKinematic instance that is being used by this controller
-       */
-      BaseKinematics base_kinematics_;
-
-      /*!
-       * \brief mutex lock for setting and getting commands
-       */
-      pthread_mutex_t pr2_base_controller_lock_;
-
-      /*!
-       * \brief (a) Updates commands to caster and wheels.
-       * Called every timestep in realtime
-       */
-      void update();
-
-      /*!
-       * \brief set the joint commands
-       */
-      void setJointCommands();
-
-      /*!
-       * \brief set the desired caster steer
-       */
-      void setDesiredCasterSteer();
-
-    private:
-
-      ros::NodeHandle node_;
-
-      ros::NodeHandle root_handle_;
-
-      ros::Subscriber cmd_sub_;
-
-      ros::Subscriber cmd_sub_deprecated_;
-
-      /*!
-       * \brief timeout specifying time that the controller waits before setting the current velocity command to zero
-       */
-      double timeout_;
-
-      /*
-       * \brief feedforward x/y/rot
-       */
-      double feedforward_trans;
-      double feedforward_rot;
-
-      /*!
-       * \brief true when new command received by node
-       */
-      bool new_cmd_available_;
-
-      /*!
-       * \brief time corresponding to when update was last called
-       */
-      ros::Time last_time_;
-
-      /*!
-       * \brief timestamp corresponding to when the command received by the node
-       */
-      ros::Time cmd_received_timestamp_;
-
-      /*!
-       * \brief Input speed command vector represents the desired speed requested by the node. Note that this may differ from the
-       * current commanded speed due to acceleration limits imposed by the controller.
-       */
-      geometry_msgs::Twist cmd_vel_t_;
-
-      /*!
-       * \brief speed command vector used internally to represent the current commanded speed
-       */
-      geometry_msgs::Twist cmd_vel_;
-
-      /*!
-       * \brief Input speed command vector represents the desired speed requested by the node.
-       */
-      geometry_msgs::Twist desired_vel_;
-
-      /*!
-       * \brief velocity limits specified externally
-       */
-      geometry_msgs::Twist max_vel_;
-
-      /*!
-       * \brief acceleration limits specified externally
-       */
-      geometry_msgs::Twist max_accel_;
-
-      /*!
-       * \brief maximum translational velocity magnitude allowable
-       */
-      double max_translational_velocity_;
-
-      /*!
-       * \brief maximum rotational velocity magnitude allowable
-       */
-      double max_rotational_velocity_;
-
-      /*!
-       * \brief local gain used for speed control of the caster (to achieve resultant position control)
-       */
-      double kp_caster_steer_;
-
-      /*!
-       * \brief low pass filter value used for finding stalls
-       */
-      double alpha_stall_;
-
-      /*!
-       * \brief vector that stores the wheel controllers
-       */
-      std::vector<boost::shared_ptr<JointVelocityController> > wheel_controller_;
-
-      /*!
-       * \brief vector that stores the caster controllers
-       */
-      std::vector<boost::shared_ptr<JointVelocityController> > caster_controller_;
-
-      /*!
-       * \brief publishes information about the caster and wheel controllers
-       */
-      boost::scoped_ptr<realtime_tools::RealtimePublisher<pr2_mechanism_controllers::BaseControllerState2> > state_publisher_;
-
-      /*!
-       * \brief computes the desired caster steers and wheel speeds
-       */
-      void computeJointCommands(const double &dT);
-
-      /*!
-       * \brief tells the wheel and caster controllers to update their speeds
-       */
-      void updateJointControllers();
-
-      /*!
-       * \brief computes the desired caster speeds given the desired base speed
-       */
-      void computeDesiredCasterSteer(const double &dT);
-
-      /*!
-       * \brief computes the desired wheel speeds given the desired base speed
-       */
-      void computeDesiredWheelSpeeds(const double &dT);
-
-      /*!
-       * \brief sends the desired wheel speeds to the wheel controllers
-       */
-      void setDesiredWheelSpeeds();
-
-      /*!
-       * \brief interpolates velocities within a given time based on maximum accelerations
-       */
-      geometry_msgs::Twist interpolateCommand(const geometry_msgs::Twist &start, const geometry_msgs::Twist &end, const geometry_msgs::Twist &max_rate, const double &dT);
-
-      /*!
-       * \brief deal with Twist commands
-       */
-      void commandCallback(const geometry_msgs::TwistConstPtr& msg);
-
-      /*!
-       * \brief callback message, used to remember where the base is commanded to go
-       */
-      geometry_msgs::Twist base_vel_msg_;
-
-      /*!
-       * \brief generic epsilon value that is used as a minimum or maximum allowable input value
-       */
-      double eps_;
-
-      /*!
-       * \brief minimum rotational velocity value allowable
-       */
-      double cmd_vel_rot_eps_;
-
-      /*!
-       * \brief Time interval between state publishing
-       */
-      double state_publish_time_,state_publish_rate_;
-
-      /*!
-       * \brief Time interval between state publishing
-       */
-      ros::Time last_publish_time_;
-
-      /*!
-       * \brief minimum tranlational velocity value allowable
-       */
-      double cmd_vel_trans_eps_;
-
-
-      /*!
-       * \brief Publish the state
-       */
-      void publishState(const ros::Time &current_time);
-
-      bool publish_state_;
-
-      /*!
-       * \brief The pid controllers for caster position
-       */
-      std::vector<control_toolbox::Pid> caster_position_pid_;
-
-      filters::MultiChannelTransferFunctionFilter<double> caster_vel_filter_;
-
-      std::vector<double> filtered_velocity_;
-
-      filters::MultiChannelTransferFunctionFilter<double> wheel_vel_filter_;
-
-      std::vector<double> filtered_wheel_velocity_;
-
-      /*!
-       * \brief The pid controllers for caster position
-       */
-      std::vector<control_toolbox::Pid> wheel_pid_controllers_;
+    geometry_msgs::msg::Twist twist;
+    uint64_t seq = 0;
   };
 
-}
+  void readJoints();
+  void writeJoints();
+  void computeJointCommands(const double & dT);
+  void computeDesiredCasterSteer(const double & dT);
+  void computeDesiredWheelSpeeds(const double & dT);
+  geometry_msgs::msg::Twist interpolateCommand(const geometry_msgs::msg::Twist & start,
+                                               const geometry_msgs::msg::Twist & end,
+                                               const geometry_msgs::msg::Twist & max_rate, const double & dT);
+  void publishState(const rclcpp::Time & time);
+
+  std::vector<std::string> caster_names_;
+  std::vector<std::string> joint_names_;
+
+  double timeout_ = 1.0;
+  double feedforward_trans_ = 0.0;
+  double feedforward_rot_ = 0.0;
+  double max_translational_velocity_ = 0.5;
+  double max_rotational_velocity_ = 10.0;
+  double kp_caster_steer_ = 80.0;  // read as in ROS 1, unused there too
+  geometry_msgs::msg::Twist max_accel_;
+  double state_publish_rate_ = 2.0;
+  bool publish_state_ = true;
+  double state_publish_time_ = 0.5;
+
+  // Command path: subscription (non-realtime) -> buffer -> update().
+  rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr cmd_sub_;
+  realtime_tools::RealtimeBuffer<Command> command_buffer_;
+  uint64_t cmd_seq_written_ = 0;  // subscription thread only
+  uint64_t cmd_seq_read_ = 0;     // realtime thread only
+  bool cmd_valid_ = false;        // a command arrived since activation
+  rclcpp::Time cmd_received_timestamp_{0, 0, RCL_ROS_TIME};
+
+  /// Input command after feedforward and limits (ROS 1 cmd_vel_t_), written by setCommand.
+  geometry_msgs::msg::Twist cmd_vel_t_;
+  /// Current command, ramped towards desired_vel_ within the acceleration limits.
+  geometry_msgs::msg::Twist cmd_vel_;
+  geometry_msgs::msg::Twist desired_vel_;
+
+  std::vector<Ros1Pid> caster_position_pid_;
+  std::vector<Ros1Pid> wheel_pid_controllers_;
+  TransferFunctionFilter caster_vel_filter_;
+  TransferFunctionFilter wheel_vel_filter_;
+  std::vector<double> filtered_velocity_;
+  std::vector<double> filtered_wheel_velocity_;
+
+  using StatePublisher = realtime_tools::RealtimePublisher<pr2_mechanism_controllers::msg::BaseControllerState2>;
+  rclcpp::Publisher<pr2_mechanism_controllers::msg::BaseControllerState2>::SharedPtr state_pub_;
+  std::unique_ptr<StatePublisher> state_publisher_;
+  rclcpp::Time last_publish_time_{0, 0, RCL_ROS_TIME};
+};
+
+}  // namespace controller
+
+#endif  // PR2_MECHANISM_CONTROLLERS__PR2_BASE_CONTROLLER2_H

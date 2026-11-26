@@ -34,16 +34,16 @@
 /*
  * Author: Sachin Chitta and Matthew Piccoli
  */
-
-#include <boost/shared_ptr.hpp>
-
+/* ROS 2 port: URDF access through urdf::Model instead of pr2_mechanism_model::RobotState; the
+ * geometry and pointVel2D are unchanged.
+ */
 #include <pr2_mechanism_controllers/base_kinematics.h>
-#include <kdl/tree.hpp>
+
+#include <cmath>
 
 using namespace controller;
 
-
-bool Wheel::init(pr2_mechanism_model::RobotState *robot_state, ros::NodeHandle &node, std::string link_name)
+bool Wheel::init(const urdf::Model & model, const std::string & link_name, std::string & error)
 {
   wheel_stuck_ = 0;
   direction_multiplier_ = 1;
@@ -52,54 +52,35 @@ bool Wheel::init(pr2_mechanism_model::RobotState *robot_state, ros::NodeHandle &
   wheel_speed_cmd_ = 0;
   wheel_speed_actual_ = 0;
 
-#if URDFDOM_1_0_0_API
-  urdf::LinkConstSharedPtr link;
-#else
-  boost::shared_ptr<const urdf::Link> link;
-#endif
-  link = robot_state->model_->robot_model_.getLink(link_name);
-  if (!link){
-    ROS_ERROR("Could not find link with name %s",link_name.c_str());
+  urdf::LinkConstSharedPtr link = model.getLink(link_name);
+  if (!link) {
+    error = "Could not find link with name " + link_name;
     return false;
   }
-  
-  if(!link->collision)
-  {
-    ROS_ERROR("Link %s does not have collision description. Add collision description for link to urdf.",link_name.c_str());
+  if (!link->collision) {
+    error = "Link " + link_name + " does not have collision description. Add collision description for link to urdf.";
     return false;
   }
-  if(!link->collision->geometry)
-  {
-    ROS_ERROR("Link %s does not have collision geometry description. Add collision geometry description for link to urdf.",link_name.c_str());
+  if (!link->collision->geometry) {
+    error = "Link " + link_name + " does not have collision geometry description. Add collision geometry description for link to urdf.";
     return false;
   }
-  if(link->collision->geometry->type != urdf::Geometry::CYLINDER)
-  {
-    ROS_ERROR("Link %s does not have cylinder geometry",link_name.c_str());
+  if (link->collision->geometry->type != urdf::Geometry::CYLINDER) {
+    error = "Link " + link_name + " does not have cylinder geometry";
     return false;
   }
-  wheel_radius_ = (dynamic_cast<urdf::Cylinder*>(link->collision->geometry.get()))->radius;
-  ROS_DEBUG("wheel name: %s, radius: %f",link_name.c_str(),wheel_radius_);
+  wheel_radius_ = (dynamic_cast<urdf::Cylinder *>(link->collision->geometry.get()))->radius;
   link_name_ = link_name;
   joint_name_ = link->parent_joint->name;
-
-  joint_ = robot_state->getJointState(joint_name_);
-  if (!joint_){
-    ROS_ERROR("Could not find joint with name %s",joint_name_.c_str());
-    return false;
-  }
 
   urdf::Vector3 offset = link->parent_joint->parent_to_joint_origin_transform.position;
   offset_.x = offset.x;
   offset_.y = offset.y;
   offset_.z = offset.z;
-//  node.param<double> ("wheel_radius_scaler", wheel_radius_scaler_, 1.0);
-  ROS_DEBUG("Loading wheel: %s",link_name_.c_str());
-  ROS_DEBUG("offset_.x: %f, offset_.y: %f, offset_.z: %f", offset_.x, offset_.y, offset_.z);
   return true;
 }
 
-bool Caster::init(pr2_mechanism_model::RobotState *robot_state,  ros::NodeHandle &node, std::string link_name)
+bool Caster::init(const urdf::Model & model, const std::string & link_name, std::string & error)
 {
   caster_stuck_ = 0;
   caster_speed_ = 0;
@@ -111,95 +92,69 @@ bool Caster::init(pr2_mechanism_model::RobotState *robot_state,  ros::NodeHandle
   steer_angle_actual_ = 0;
   num_children_ = 0;
 
-#if URDFDOM_1_0_0_API
-  urdf::LinkConstSharedPtr link;
-#else
-  boost::shared_ptr<const urdf::Link> link;
-#endif
-  link = robot_state->model_->robot_model_.getLink(link_name);
-  if (!link){
-    ROS_ERROR("Could not find link with name %s",link_name.c_str());
+  urdf::LinkConstSharedPtr link = model.getLink(link_name);
+  if (!link) {
+    error = "Could not find link with name " + link_name;
     return false;
   }
-  ROS_DEBUG("caster name: %s",link_name.c_str());
   link_name_ = link_name;
+  if (!link->parent_joint) {
+    error = "Link " + link_name + " has no parent joint";
+    return false;
+  }
   joint_name_ = link->parent_joint->name;
 
-  joint_ = robot_state->getJointState(joint_name_);
-  if (!joint_){
-    ROS_ERROR("Could not find joint with name %s",joint_name_.c_str());
-    return false;
-  }
   urdf::Vector3 offset = link->parent_joint->parent_to_joint_origin_transform.position;
   offset_.x = offset.x;
   offset_.y = offset.y;
   offset_.z = offset.z;
 
-  for(unsigned int i=0; i < link->child_links.size(); i++)
-  {
-#if URDFDOM_1_0_0_API
-    urdf::LinkSharedPtr child = link->child_links[i];
-#else
-    boost::shared_ptr<urdf::Link> child = link->child_links[i];
-#endif
-    Wheel tmp;
-    parent_->wheel_.push_back(tmp);
-    if(!parent_->wheel_[parent_->num_wheels_].init(robot_state, node, child->name))
-    {
-      ROS_ERROR("Could not initialize caster %s",link_name.c_str());
-      return false;
-    }
-    parent_->num_wheels_++;
-    num_children_++;
+  wheel_link_names_.clear();
+  for (const auto & child : link->child_links) {
+    wheel_link_names_.push_back(child->name);
   }
+  num_children_ = static_cast<int>(wheel_link_names_.size());
   return true;
 }
 
-bool BaseKinematics::init(pr2_mechanism_model::RobotState *robot_state, ros::NodeHandle &node)
+bool BaseKinematics::init(const urdf::Model & model, const std::vector<std::string> & caster_names,
+                          double wheel_radius_multiplier, std::string & error)
 {
-  std::string caster_names_string;
-  std::vector<std::string> caster_names;
-  name_ = node.getNamespace();
-  //Initialize stuff
   MAX_DT_ = 0.01;
   num_wheels_ = 0;
   num_casters_ = 0;
+  caster_.clear();
+  wheel_.clear();
 
-  robot_state_ = robot_state;
-
-  node.param<std::string> ("caster_names",caster_names_string,"");
-  std::stringstream ss(caster_names_string);
-  std::string tmp;
-  while(ss >> tmp)
-  {
-    caster_names.push_back(tmp);
-  }
-
-  for(unsigned int i=0; i < caster_names.size(); i++)
-  {
-    Caster tmp;
-    caster_.push_back(tmp);
-    caster_[num_casters_].parent_ = this;
-    ROS_DEBUG("caster name: %s",caster_names[i].c_str());
-    ros::NodeHandle n(name_);
-    if(!caster_[num_casters_].init(robot_state, n, caster_names[i]))
-    {
-      ROS_ERROR("Could not initialize base kinematics");
+  // Build all casters and wheels first, then set the pointers: ROS 1 pushed wheels into the
+  // vector from Caster::init and fixed up the parent pointers afterwards for the same reason.
+  caster_.resize(caster_names.size());
+  for (size_t i = 0; i < caster_names.size(); ++i) {
+    if (!caster_[i].init(model, caster_names[i], error)) {
+      error = "Could not initialize base kinematics: " + error;
       return false;
     }
-    num_casters_++;
+    for (const auto & wheel_link : caster_[i].wheel_link_names_) {
+      Wheel w;
+      if (!w.init(model, wheel_link, error)) {
+        error = "Could not initialize caster " + caster_names[i] + ": " + error;
+        return false;
+      }
+      wheel_.push_back(w);
+    }
   }
+  num_casters_ = static_cast<int>(caster_.size());
+  num_wheels_ = static_cast<int>(wheel_.size());
 
-  //  node.param<double> ("wheel_radius", wheel_radius_, 0.074792);
-  double multiplier;
-  node.param<double> ("wheel_radius_multiplier", multiplier, 1.0);
+  joints_.assign(num_casters_ + num_wheels_, JointData());
   int wheel_counter = 0;
-  for(int j = 0; j < num_casters_; j++)
-  {
-    for(int i = 0; i < caster_[j].num_children_; i++)
-    {
+  for (int j = 0; j < num_casters_; j++) {
+    caster_[j].parent_ = this;
+    caster_[j].joint_ = &joints_[j];
+    for (int i = 0; i < caster_[j].num_children_; i++) {
       wheel_[wheel_counter].parent_ = &(caster_[j]);
-      wheel_[wheel_counter].wheel_radius_*=multiplier;
+      wheel_[wheel_counter].joint_ = &joints_[num_casters_ + wheel_counter];
+      wheel_[wheel_counter].wheel_radius_ *= wheel_radius_multiplier;
       wheel_counter++;
     }
   }
@@ -208,7 +163,7 @@ bool BaseKinematics::init(pr2_mechanism_model::RobotState *robot_state, ros::Nod
 
 void Wheel::updatePosition()
 {
-  geometry_msgs::Point result = parent_->offset_;
+  geometry_msgs::msg::Point result = parent_->offset_;
   double costh = cos(parent_->joint_->position_);
   double sinth = sin(parent_->joint_->position_);
   result.x += costh * offset_.x - sinth * offset_.y;
@@ -219,18 +174,29 @@ void Wheel::updatePosition()
 
 void BaseKinematics::computeWheelPositions()
 {
-  for(int i = 0; i < num_wheels_; i++)
-  {
+  for (int i = 0; i < num_wheels_; i++) {
     wheel_[i].updatePosition();
   }
-
 }
 
-geometry_msgs::Twist BaseKinematics::pointVel2D(const geometry_msgs::Point& pos, const geometry_msgs::Twist& vel)
+geometry_msgs::msg::Twist BaseKinematics::pointVel2D(const geometry_msgs::msg::Point & pos,
+                                                     const geometry_msgs::msg::Twist & vel) const
 {
-  geometry_msgs::Twist result;
+  geometry_msgs::msg::Twist result;
   result.linear.x = vel.linear.x - pos.y * vel.angular.z;
   result.linear.y = vel.linear.y + pos.x * vel.angular.z;
   result.angular.z = 0;
   return result;
+}
+
+std::vector<std::string> BaseKinematics::jointNames() const
+{
+  std::vector<std::string> names;
+  for (const auto & c : caster_) {
+    names.push_back(c.joint_name_);
+  }
+  for (const auto & w : wheel_) {
+    names.push_back(w.joint_name_);
+  }
+  return names;
 }

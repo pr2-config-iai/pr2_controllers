@@ -2,6 +2,39 @@
 Changelog for package pr2_mechanism_controllers
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+2.0.0 (unreleased)
+------------------
+* Port to ROS 2 (Jazzy) as ros2_control controllers. Only the base is built:
+  ``pr2_mechanism_controllers/Pr2BaseController2`` and ``pr2_mechanism_controllers/Pr2Odometry``
+  (library ``pr2_mechanism_controllers_base``), plus all messages. Pr2BaseController,
+  CasterController, LaserScannerTrajController, Pr2GripperController, the scripts and the
+  ROS 1 tests are not ported (SetProfile.srv is not generated).
+* The control and odometry math is ROS 1's (IAI's noetic-devel, with the feedforward terms and
+  the wheel PID call order of 2024). Noetic's ``control_toolbox::Pid::computeCommand(error,
+  error_dot, dt)`` and ``filters::MultiChannelTransferFunctionFilter`` are reproduced in
+  ``ros1_compat.h`` so that the efforts are the same numbers.
+* Joints come from ros2_control interfaces: position, velocity and effort state, effort command
+  (the odometry reads position and velocity only). Geometry from the URDF as before.
+* Parameters are the ROS 1 names with ``.`` for ``/`` (for example
+  ``fl_caster_rotation_joint.position_controller.p``); YAML anchors are not supported by ROS 2
+  parameter files, so the gains are written out.
+* Pr2BaseController2: the command (``~/command``) goes through a RealtimeBuffer instead of a
+  mutex; after activation the command is zero until a new one arrives (ROS 1 ramped towards
+  the last command received before the restart for up to the timeout); on activation the casters
+  keep their current angle (ROS 1 steered them to 0 or pi at the first zero command; kept while
+  the port is tested); on deactivation the efforts are zeroed (ROS 1's controller manager zeroed
+  them every cycle); the unused caster velocity controllers are not created.
+* Both controllers need the state interface ``<caster joint>/calibrated`` (1 when calibrated,
+  exported by pr2_ros2_control) and refuse to activate if a caster is not calibrated, as ROS 1
+  refused to load (it checked ``JointState::calibrated_``).
+  The refusal is a lifecycle FAILURE: the controller stays inactive and can be activated once
+  the casters are calibrated.
+* As ROS 1's ``starting()``, activation keeps the PID integrals, the velocity filter histories
+  and the state publishing time (the first state message goes out on the first update).
+* Pr2Odometry: fixed-size SVD (no allocation in the loop); no tf_prefix;
+  topics ``~/odom`` (named by odom_frame), ``~/state``, ``~/odometer``; with verbose the
+  odometry matrix is filled by its own index (ROS 1 wrote every entry to the iteration index).
+
 1.10.18 (2021-05-08)
 --------------------
 * 2to3 -w -f print . (`#401 <https://github.com/PR2/pr2_controllers/issues/401>`_)

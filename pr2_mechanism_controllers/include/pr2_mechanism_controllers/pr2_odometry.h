@@ -31,25 +31,40 @@
  *  ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
  *  POSSIBILITY OF SUCH DAMAGE.
  *********************************************************************/
+/* ROS 2 port of Pr2Odometry as a ros2_control controller that only reads state interfaces
+ * (caster and wheel position and velocity). The estimate is ROS 1's: per wheel, the measured
+ * rolling speed (minus the part the caster's steering causes) and a no-slip constraint give two
+ * rows of a 16x3 system for (vx, vy, wz), solved by iteratively reweighted least squares and
+ * integrated in the odom frame. Changes (see the CHANGELOG):
+ *  - the SVD uses fixed-size matrices (ROS 1: Eigen::MatrixXf), so nothing allocates in the loop;
+ *  - the caster calibration check is done on activation, from <caster joint>/calibrated;
+ *  - tf_prefix is gone (ROS 2 has none); the optional transform (publish_tf) is still ROS 1's
+ *    base_footprint -> odom, i.e. odom as a child of base_footprint;
+ *  - the topics live under the controller's node: ~/odom (named by odom_frame as in ROS 1),
+ *    ~/state, ~/odometer, and with verbose ~/debug and ~/odometry_matrix.
+ */
+#ifndef PR2_MECHANISM_CONTROLLERS__PR2_ODOMETRY_H
+#define PR2_MECHANISM_CONTROLLERS__PR2_ODOMETRY_H
+
+#include <memory>
+#include <string>
 
 #include <Eigen/Core>
 #include <Eigen/SVD>
-#include <nav_msgs/Odometry.h>
-#include <pr2_mechanism_controllers/Odometer.h>
-#include <realtime_tools/realtime_publisher.h>
-#include <tf/tfMessage.h>
-#include <tf/tf.h>
+
+#include <controller_interface/controller_interface.hpp>
+#include <geometry_msgs/msg/point.hpp>
+#include <geometry_msgs/msg/twist.hpp>
+#include <nav_msgs/msg/odometry.hpp>
+#include <rclcpp/rclcpp.hpp>
+#include <realtime_tools/realtime_publisher.hpp>
+#include <tf2_msgs/msg/tf_message.hpp>
+
 #include <pr2_mechanism_controllers/base_kinematics.h>
-#include <angles/angles.h>
-
-#include <boost/scoped_ptr.hpp>
-
-#include <std_msgs/Float64.h>
-#include <pr2_mechanism_controllers/OdometryMatrix.h>
-#include <pr2_mechanism_controllers/DebugInfo.h>
-
-#include <std_msgs/Bool.h>
-#include <pr2_mechanism_controllers/BaseOdometryState.h>
+#include <pr2_mechanism_controllers/msg/base_odometry_state.hpp>
+#include <pr2_mechanism_controllers/msg/debug_info.hpp>
+#include <pr2_mechanism_controllers/msg/odometer.hpp>
+#include <pr2_mechanism_controllers/msg/odometry_matrix.hpp>
 
 namespace controller
 {
@@ -59,269 +74,87 @@ typedef Eigen::Matrix<float, 16, 1> OdomMatrix16x1;
 typedef Eigen::Matrix<float, 16, 3> OdomMatrix16x3;
 typedef Eigen::Matrix<float, 16, 16> OdomMatrix16x16;
 
+class Pr2Odometry : public controller_interface::ControllerInterface
+{
+public:
+  controller_interface::CallbackReturn on_init() override;
+  controller_interface::InterfaceConfiguration command_interface_configuration() const override;
+  controller_interface::InterfaceConfiguration state_interface_configuration() const override;
+  controller_interface::CallbackReturn on_configure(const rclcpp_lifecycle::State & previous_state) override;
+  controller_interface::CallbackReturn on_activate(const rclcpp_lifecycle::State & previous_state) override;
+  controller_interface::return_type update(const rclcpp::Time & time, const rclcpp::Duration & period) override;
 
-  /*! \class
-  \brief This class inherits from Controller and computes the base odometry
-  */
-  class Pr2Odometry : public pr2_controller_interface::Controller
-  {
-    public:
+  void getOdometry(double & x, double & y, double & yaw, double & vx, double & vy, double & vw);
+  void getOdometry(geometry_msgs::msg::Point & odom, geometry_msgs::msg::Twist & odom_vel);
+  void getOdometryMessage(nav_msgs::msg::Odometry & msg);
 
-    /*!
-    * \brief Constructor for the odometry
-    */
-    Pr2Odometry();
+private:
+  void readJoints();
+  bool isInputValid();
+  void updateOdometry();
+  void computeBaseVelocity();
+  double getCorrectedWheelSpeed(const int & index);
+  OdomMatrix3x1 iterativeLeastSquares(const OdomMatrix16x3 & lhs, const OdomMatrix16x1 & rhs, const int & max_iter);
+  OdomMatrix16x16 findWeightMatrix(const OdomMatrix16x1 & residual);
+  void populateCovariance(const double & residual, nav_msgs::msg::Odometry & msg);
+  void publish();
+  void publishOdometer();
+  void publishState();
+  void publishTransform();
 
-    /*!
-    * \brief Destructor for the odometry
-    */
-    ~Pr2Odometry();
+  BaseKinematics base_kin_;
+  std::vector<std::string> joint_names_;
 
-    /*!
-    * \brief Initializes and loads odometry information from the param server
-    * @param robot_state The robot's current state
-    * @param config Tiny xml element pointing to this controller
-    * @return Successful init
-    */
-    bool init(pr2_mechanism_model::RobotState *robot_state, ros::NodeHandle &node);
+  double odometer_distance_ = 0.0;
+  double odometer_angle_ = 0.0;
+  /// x, y and (in z) yaw in the odom frame.
+  geometry_msgs::msg::Point odom_;
+  geometry_msgs::msg::Twist odom_vel_;
+  int ils_max_iterations_ = 3;
+  double odometry_residual_max_ = 0.0;
+  std::string odom_frame_, base_footprint_frame_, base_link_frame_;
 
-    /*
-    * \brief  The starting method is called by the realtime thread just before
-    * the first call to update.  Overrides Controller.staring().
-    * @return Successful start
-    */
-    void starting();
+  rclcpp::Time current_time_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time last_time_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time last_publish_time_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time last_transform_publish_time_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time last_state_publish_time_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time last_odometer_publish_time_{0, 0, RCL_ROS_TIME};
+  double expected_publish_time_ = 0.0;
+  double expected_odometer_publish_time_ = 0.0;
+  double expected_state_publish_time_ = 0.0;
 
-    /*!
-    * \brief (a) Updates positions of the caster and wheels.
-    * Called every timestep in realtime
-    */
-    void update();
+  double sigma_x_ = 0.002, sigma_y_ = 0.002, sigma_theta_ = 0.017;
+  double cov_x_y_ = 0.0, cov_x_theta_ = 0.0, cov_y_theta_ = 0.0;
+  bool publish_tf_ = true;
+  uint32_t sequence_ = 0;  // unsigned: wraps without undefined behaviour
+  bool first_update_ = true;
+  bool verbose_ = false, publish_odom_ = true, publish_odometer_ = true, publish_state_ = true;
+  double odom_publish_rate_ = 30.0, odometer_publish_rate_ = 1.0, state_publish_rate_ = 1.0;
+  double caster_calibration_multiplier_ = 1.0;
 
-    /*!
-    * \brief Publishes the currently computed odometry information
-    */
-    void publish();
+  OdomMatrix16x3 cbv_lhs_, fit_lhs_;
+  OdomMatrix16x1 cbv_rhs_, fit_residual_, odometry_residual_;
+  OdomMatrix16x1 fit_rhs_;
+  OdomMatrix16x16 weight_matrix_, w_fit;
+  OdomMatrix3x1 cbv_soln_, fit_soln_;
 
-    /*!
-    * \brief Publishes the currently computed odometry information to tf
-    */
-    void publishTransform();
+  template <class M>
+  using RtPub = realtime_tools::RealtimePublisher<M>;
+  rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
+  rclcpp::Publisher<pr2_mechanism_controllers::msg::BaseOdometryState>::SharedPtr state_pub_;
+  rclcpp::Publisher<pr2_mechanism_controllers::msg::Odometer>::SharedPtr odometer_pub_;
+  rclcpp::Publisher<tf2_msgs::msg::TFMessage>::SharedPtr tf_pub_;
+  rclcpp::Publisher<pr2_mechanism_controllers::msg::DebugInfo>::SharedPtr debug_pub_;
+  rclcpp::Publisher<pr2_mechanism_controllers::msg::OdometryMatrix>::SharedPtr matrix_pub_;
+  std::unique_ptr<RtPub<nav_msgs::msg::Odometry>> odometry_publisher_;
+  std::unique_ptr<RtPub<pr2_mechanism_controllers::msg::BaseOdometryState>> state_publisher_;
+  std::unique_ptr<RtPub<pr2_mechanism_controllers::msg::Odometer>> odometer_publisher_;
+  std::unique_ptr<RtPub<tf2_msgs::msg::TFMessage>> transform_publisher_;
+  std::unique_ptr<RtPub<pr2_mechanism_controllers::msg::DebugInfo>> debug_publisher_;
+  std::unique_ptr<RtPub<pr2_mechanism_controllers::msg::OdometryMatrix>> matrix_publisher_;
+};
 
-    /*!
-    * \brief Publishes the currently computed odometer information
-    */
-    void publishOdometer();
+}  // namespace controller
 
-    /*!
-    * \brief Publishes the odometry state information
-    */
-    void publishState();
-
-
-    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
-
-    private:
-
-    ros::NodeHandle node_;
-
-    /*!
-    * \brief class where the robot's information is computed and stored
-    */
-    BaseKinematics base_kin_;
-
-    /*!
-    * \brief Finds and stores the latest odometry information
-    */
-    void updateOdometry();
-
-    /*!
-    * \brief Builds the odometry message and prepares it for sending
-    * @param msg The nav_msgs::Odometry into which the odometry values are placed
-    */
-    void getOdometryMessage(nav_msgs::Odometry &msg);
-
-    /*!
-    * \brief Takes the current odometery information and stores it into the six double parameters
-    * @param x X component of the current odom position
-    * @param y Y component of the current odom position
-    * @param yaw Yaw (theta) component of the current odom position
-    * @param vx X component of the current odom velocity
-    * @param vy Y component of the current odom velocity
-    * @param vw Angular velocity (omega) component of the current odom velocity
-    */
-    void getOdometry(double &x, double &y, double &yaw, double &vx, double &vy, double &vw);
-
-    /*!
-    * \brief Takes the current odometry information and stores it into the Point and Twist parameters
-    * @param odom Point into which the odometry position is placed (z is theta)
-    * @param odom_vel into which the odometry velocity is placed
-    */
-    void getOdometry(geometry_msgs::Point &odom, geometry_msgs::Twist &odom_vel);
-
-    /*!
-    * \brief Computes the base velocity from the caster positions and wheel speeds
-    */
-    void computeBaseVelocity();
-
-    /*!
-    * \brief Computes the wheel's speed adjusted for the attached caster's rotational velocity
-    * @param index The index of the wheel
-    */
-    double getCorrectedWheelSpeed(const int &index);
-
-    /*!
-    * \brief Function used to compute the most likely solution to the odometry using iterative least squares
-    */
-    OdomMatrix3x1 iterativeLeastSquares(const OdomMatrix16x3 &lhs, const OdomMatrix16x1 &rhs, const int &max_iter);
-
-    /*!
-    * \brief Finds the weight matrix from the iterative least squares residuals
-    */
-    OdomMatrix16x16 findWeightMatrix(const OdomMatrix16x1 &residual);
-
-    /*!
-    * \brief Total distance traveled by the base as computed by the odometer
-    */
-    double odometer_distance_;
-
-    /*!
-    * \brief Total angular distance traveled by the base as computed by the odometer
-    */
-    double odometer_angle_;
-
-    /*!
-    * \brief Stores the last update time and the current update time
-    */
-    ros::Time last_time_,current_time_;
-
-    /*!
-    * \brief Point that stores the current translational position (x,y) and angular position (z)
-    */
-    geometry_msgs::Point odom_;
-
-    /*!
-    * \brief Twist that remembers the current translational velocities (vel.vx, vel.vy) and angular position (ang_vel.vz)
-    */
-    geometry_msgs::Twist odom_vel_;
-
-    /*!
-    * \brief Number of iterations used during iterative least squares
-    */
-    int ils_max_iterations_;
-
-    /*!
-    * \brief Maximum residual from the iteritive least squares
-    */
-    double odometry_residual_max_;
-
-    /*!
-    * \brief The topic name of the published odometry
-    */
-    std::string odom_frame_;
-
-    /*!
-    * \brief The topic name of the base link frame
-    */
-    std::string base_link_frame_;
-
-    /*!
-    * \brief The topic name of the base footprint frame
-    */
-    std::string base_footprint_frame_;
-
-    /*!
-    * \brief The last time the odometry information was published
-    */
-    ros::Time last_publish_time_;
-
-    /*!
-    * \brief The last time the odometry information was published
-    */
-    ros::Time last_transform_publish_time_;
-
-    /*!
-    * \brief The last time the odometry information was published
-    */
-    ros::Time last_odometer_publish_time_;
-
-    /*!
-    * \brief The last time the odometry information was published
-    */
-    ros::Time last_state_publish_time_;
-
-    /*!
-    * \brief The time that the odometry is expected to be published next
-    */
-    double expected_publish_time_;
-
-    /*!
-    * \brief The time that the odometry is expected to be published next
-    */
-    double expected_odometer_publish_time_;
-
-    /*!
-    * \brief The time that the odometry is expected to be published next
-    */
-    double expected_state_publish_time_;
-
-    /*!
-    * \brief The RealtimePublisher that does the realtime publishing of the odometry
-    */
-    boost::scoped_ptr<realtime_tools::RealtimePublisher <nav_msgs::Odometry> > odometry_publisher_ ;
-
-    /*!
-    * \brief The RealtimePublisher that does the realtime publishing of the odometry
-    */
-    boost::scoped_ptr<realtime_tools::RealtimePublisher <pr2_mechanism_controllers::Odometer> > odometer_publisher_ ;  
-
-    /*!
-    * \brief The RealtimePublisher that does the realtime publishing of the odometry state
-    */
-    boost::scoped_ptr<realtime_tools::RealtimePublisher <pr2_mechanism_controllers::BaseOdometryState> > state_publisher_ ;  
-
-    /*!
-    * \brief Publishes the transform between the odometry frame and the base frame
-    */
-    boost::scoped_ptr<realtime_tools::RealtimePublisher <tf::tfMessage> > transform_publisher_ ;
-
-    double sigma_x_,sigma_y_,sigma_theta_,cov_x_y_,cov_x_theta_,cov_y_theta_;
-
-    double base_link_floor_z_offset_;
-
-    /// enable or disable tf publishing
-    bool publish_tf_;
-
-
-    /*!
-    * \brief populate the covariance part of the odometry message
-    */
-    void populateCovariance(const double &residual, nav_msgs::Odometry &msg);
-
-    boost::scoped_ptr<realtime_tools::RealtimePublisher <pr2_mechanism_controllers::OdometryMatrix> > matrix_publisher_;
-    boost::scoped_ptr<realtime_tools::RealtimePublisher <pr2_mechanism_controllers::DebugInfo> > debug_publisher_;
-
-    int sequence_;
-
-    bool isInputValid();
-
-    bool verbose_, publish_odom_, publish_odometer_, publish_state_;
-
-    double odom_publish_rate_;
-
-    double odometer_publish_rate_;
-
-    double state_publish_rate_;
-
-    double caster_calibration_multiplier_;
-
-    OdomMatrix16x3  cbv_lhs_, fit_lhs_;
-    OdomMatrix16x1  cbv_rhs_, fit_residual_, odometry_residual_;
-    OdomMatrix16x1  fit_rhs_;
-    OdomMatrix16x16 weight_matrix_, w_fit;
-    OdomMatrix3x1   cbv_soln_, fit_soln_;
-
-    std::string tf_prefix_;
-
-  };
-}
+#endif  // PR2_MECHANISM_CONTROLLERS__PR2_ODOMETRY_H

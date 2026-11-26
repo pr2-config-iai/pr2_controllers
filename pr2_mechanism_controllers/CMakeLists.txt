@@ -1,80 +1,72 @@
-# http://ros.org/doc/groovy/api/catkin/html/user_guide/supposed.html
-cmake_minimum_required(VERSION 2.8.3)
+cmake_minimum_required(VERSION 3.8)
 project(pr2_mechanism_controllers)
 
-# Load catkin and all dependencies required for this package
-find_package(catkin REQUIRED COMPONENTS std_msgs geometry_msgs pr2_mechanism_msgs nav_msgs pr2_msgs visualization_msgs diagnostic_msgs pr2_controller_interface roscpp pr2_controllers_msgs pr2_mechanism_model realtime_tools robot_mechanism_controllers  pluginlib rosconsole tf angles control_toolbox filters diagnostic_updater message_generation)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  add_compile_options(-Wall -Wextra -Wno-unused-parameter)
+endif()
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)  # ROS 1 built with -O3
+endif()
 
-list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
-
-add_message_files(
-   DIRECTORY msg
-   FILES
-   BaseControllerState2.msg
-   BaseControllerState.msg
-   BaseOdometryState.msg
-   DebugInfo.msg
-   Odometer.msg
-   OdometryMatrix.msg
-   TrackLinkCmd.msg
-)
-
-add_service_files(
-   DIRECTORY srv
-   FILES
-   SetProfile.srv
-)
-
+find_package(ament_cmake REQUIRED)
+find_package(rosidl_default_generators REQUIRED)
+find_package(eigen3_cmake_module REQUIRED)
 find_package(Eigen3 REQUIRED)
-find_package(Boost REQUIRED COMPONENTS thread)
+set(THIS_PACKAGE_DEPENDS
+  angles controller_interface geometry_msgs hardware_interface nav_msgs pluginlib rclcpp
+  rclcpp_lifecycle realtime_tools std_msgs tf2_msgs urdf)
+foreach(dep IN ITEMS ${THIS_PACKAGE_DEPENDS})
+  find_package(${dep} REQUIRED)
+endforeach()
 
-include_directories(include ${EIGEN3_INCLUDE_DIRS} ${Boost_INCLUDE_DIRS}
-   ${catkin_INCLUDE_DIRS})
-
-## Generate added messages and services with any dependencies listed here
-generate_messages( DEPENDENCIES geometry_msgs std_msgs)
-
-catkin_package(
-    DEPENDS EIGEN3
-    CATKIN_DEPENDS std_msgs geometry_msgs pr2_mechanism_msgs nav_msgs pr2_msgs visualization_msgs diagnostic_msgs pr2_controller_interface roscpp pr2_controllers_msgs pr2_mechanism_model realtime_tools robot_mechanism_controllers  pluginlib rosconsole tf angles control_toolbox filters diagnostic_updater message_runtime
-    INCLUDE_DIRS include
-    LIBRARIES pr2_mechanism_controllers
+# All ROS 1 messages (plain fields, no headers); SetProfile.srv belonged to the laser tilt
+# controller, which is not ported.
+rosidl_generate_interfaces(${PROJECT_NAME}
+  msg/BaseControllerState.msg
+  msg/BaseControllerState2.msg
+  msg/BaseOdometryState.msg
+  msg/DebugInfo.msg
+  msg/Odometer.msg
+  msg/OdometryMatrix.msg
+  msg/TrackLinkCmd.msg
+  DEPENDENCIES geometry_msgs std_msgs
 )
+rosidl_get_typesupport_target(cpp_typesupport_target ${PROJECT_NAME} rosidl_typesupport_cpp)
 
-add_definitions(-O3)
-
-add_library( pr2_mechanism_controllers
-  src/laser_scanner_traj_controller.cpp
-  src/caster_controller.cpp
+add_library(${PROJECT_NAME}_base SHARED
   src/base_kinematics.cpp
-  src/pr2_odometry.cpp
-  src/pr2_base_controller.cpp
   src/pr2_base_controller2.cpp
-  src/pr2_gripper_controller.cpp
-  src/trajectory.cpp
-  )
-find_package(PkgConfig)
-pkg_check_modules(URDFDOM REQUIRED urdfdom)
-message(STATUS "Find URDFDOM ${URDFDOM_VERSION}")
-target_compile_definitions(pr2_mechanism_controllers PRIVATE -DURDFDOM_1_0_0_API)
-target_link_libraries(pr2_mechanism_controllers ${Boost_LIBRARIES} 
-   ${catkin_LIBRARIES})
-add_dependencies(pr2_mechanism_controllers
-   ${pr2_mechanism_controllers_EXPORTED_TARGETS} ${pr2_msgs_EXPORTED_TARGETS})
-pr2_enable_rpath(pr2_mechanism_controllers)
+  src/pr2_odometry.cpp
+)
+target_compile_features(${PROJECT_NAME}_base PUBLIC cxx_std_17)
+target_include_directories(${PROJECT_NAME}_base PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include/${PROJECT_NAME}>)
+target_link_libraries(${PROJECT_NAME}_base PUBLIC
+  Eigen3::Eigen
+  ${cpp_typesupport_target}
+  angles::angles
+  controller_interface::controller_interface
+  hardware_interface::hardware_interface
+  pluginlib::pluginlib
+  rclcpp::rclcpp
+  rclcpp_lifecycle::rclcpp_lifecycle
+  realtime_tools::realtime_tools
+  urdf::urdf
+  ${geometry_msgs_TARGETS} ${nav_msgs_TARGETS} ${std_msgs_TARGETS} ${tf2_msgs_TARGETS})
 
-# TODO: tests
+pluginlib_export_plugin_description_file(controller_interface controller_plugins.xml)
 
-install(TARGETS pr2_mechanism_controllers
-   RUNTIME DESTINATION ${CATKIN_GLOBAL_BIN_DESTINATION}
-   ARCHIVE DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
-   LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION})
+install(TARGETS ${PROJECT_NAME}_base EXPORT export_${PROJECT_NAME}
+  ARCHIVE DESTINATION lib LIBRARY DESTINATION lib RUNTIME DESTINATION bin)
+install(DIRECTORY include/ DESTINATION include/${PROJECT_NAME})
 
-install(DIRECTORY include/${PROJECT_NAME}/
-   DESTINATION ${CATKIN_PACKAGE_INCLUDE_DESTINATION})
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_base_port test/test_base_port.cpp)
+  target_link_libraries(test_base_port ${PROJECT_NAME}_base)
+endif()
 
-install(FILES controller_plugins.xml
-   DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})
-
-install(DIRECTORY scripts/
-   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
+ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
+ament_export_dependencies(rosidl_default_runtime eigen3_cmake_module Eigen3 ${THIS_PACKAGE_DEPENDS})
+ament_package()

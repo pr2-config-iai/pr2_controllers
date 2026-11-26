@@ -34,272 +34,113 @@
 /*
  * Author: Sachin Chitta and Matthew Piccoli
  */
+/* ROS 2 port: the caster and wheel geometry of the PR2 base, read from the URDF as in ROS 1.
+ * The ROS 1 classes pointed into pr2_mechanism_model's JointState; here each caster and wheel
+ * points into a JointData of BaseKinematics, which the controllers fill from their state
+ * interfaces before and read their effort commands from after the computation.
+ */
+#ifndef PR2_MECHANISM_CONTROLLERS__BASE_KINEMATICS_H
+#define PR2_MECHANISM_CONTROLLERS__BASE_KINEMATICS_H
 
-#ifndef PR2_BASE_KINEMATICS_H
-#define PR2_BASE_KINEMATICS_H
+#include <string>
+#include <vector>
 
-#include <pr2_mechanism_model/robot.h>
-#include <pr2_controller_interface/controller.h>
-#include <geometry_msgs/Twist.h>
-#include <geometry_msgs/Point.h>
-#include <control_toolbox/filters.h>
-#include <boost/thread/condition.hpp>
+#include <geometry_msgs/msg/point.hpp>
+#include <geometry_msgs/msg/twist.hpp>
+#include <urdf/model.h>
 
 namespace controller
 {
-  class Wheel;
-  class Caster;
-  class BaseKinematics;
-  /*! \class
-   \brief This class keeps track of the wheels
+class Caster;
+class BaseKinematics;
+
+/// The parts of ROS 1's pr2_mechanism_model::JointState the base controllers use.
+struct JointData
+{
+  double position_ = 0.0;
+  double velocity_ = 0.0;
+  double measured_effort_ = 0.0;
+  double commanded_effort_ = 0.0;
+};
+
+class Wheel
+{
+public:
+  JointData * joint_ = nullptr;
+  /// Position of the wheel joint relative to its caster (from the URDF joint origin).
+  geometry_msgs::msg::Point offset_;
+  std::string joint_name_;
+  std::string link_name_;
+  /// Position of the wheel relative to the base, updated with the caster angle.
+  geometry_msgs::msg::Point position_;
+  Caster * parent_ = nullptr;
+  double wheel_speed_actual_ = 0.0;
+  double wheel_speed_cmd_ = 0.0;
+  double wheel_speed_error_ = 0.0;
+  double wheel_speed_filtered_ = 0.0;
+  int direction_multiplier_ = 1;
+  int wheel_stuck_ = 0;
+  double wheel_radius_ = 0.0;
+
+  bool init(const urdf::Model & model, const std::string & link_name, std::string & error);
+  void updatePosition();
+};
+
+class Caster
+{
+public:
+  JointData * joint_ = nullptr;
+  /// Position of the caster joint relative to the base (from the URDF joint origin).
+  geometry_msgs::msg::Point offset_;
+  std::string link_name_;
+  std::string joint_name_;
+  BaseKinematics * parent_ = nullptr;
+  int num_children_ = 0;
+  double steer_angle_actual_ = 0.0;
+  double steer_angle_desired_ = 0.0;
+  double steer_velocity_desired_ = 0.0;
+  double steer_angle_stored_ = 0.0;
+  double caster_position_error_ = 0.0;
+  double caster_speed_error_ = 0.0;
+  double caster_speed_filtered_ = 0.0;
+  double caster_speed_ = 0.0;
+  int caster_stuck_ = 0;
+  /// Link names of this caster's wheels (URDF child links), in URDF order.
+  std::vector<std::string> wheel_link_names_;
+
+  bool init(const urdf::Model & model, const std::string & link_name, std::string & error);
+};
+
+class BaseKinematics
+{
+public:
+  /**
+   * Reads the casters (caster_names, as in ROS 1 the caster rotation links) and their wheels
+   * (the casters' child links) from the URDF. wheel_radius_multiplier scales the radii.
    */
-  class Wheel
-  {
-    public:
+  bool init(const urdf::Model & model, const std::vector<std::string> & caster_names,
+            double wheel_radius_multiplier, std::string & error);
 
-      /*!
-       * \brief JointState for this wheel joint
-       */
-      pr2_mechanism_model::JointState *joint_;
+  /// Wheel positions for the current caster angles.
+  void computeWheelPositions();
 
-      /*!
-       * \brief default offset from the parent caster before any transformations
-       */
-      geometry_msgs::Point offset_;
+  /// Velocity of a point at pos on a body moving with vel (2D).
+  geometry_msgs::msg::Twist pointVel2D(const geometry_msgs::msg::Point & pos,
+                                       const geometry_msgs::msg::Twist & vel) const;
 
-      /*!
-       * \brief name of the joint
-       */
-      std::string joint_name_;
+  /// Joint names: the casters first, then the wheels, as in ROS 1's state message.
+  std::vector<std::string> jointNames() const;
 
-      /*!
-       * \brief name of the link
-       */
-      std::string link_name_;
+  int num_wheels_ = 0;
+  int num_casters_ = 0;
+  std::vector<Wheel> wheel_;
+  std::vector<Caster> caster_;
+  /// One per caster, then one per wheel (the order of jointNames()).
+  std::vector<JointData> joints_;
+  /// Upper limit of the time step used by the base controller (ROS 1: 0.01 s).
+  double MAX_DT_ = 0.01;
+};
 
+}  // namespace controller
 
-      /*!
-       * \brief offset_ after rotation transformation from the parent caster's position
-       */
-      geometry_msgs::Point position_;
-
-      /*!
-       * \brief the caster on which this wheel is mounted
-       */
-      Caster *parent_;
-
-      /*!
-       * \brief actual wheel speeds
-       */
-      double wheel_speed_actual_;
-
-      /*!
-       * \brief desired wheel speed
-       */
-      double wheel_speed_cmd_;
-
-      /*!
-       * \brief difference between desired and actual speed
-       */
-      double wheel_speed_error_;
-
-      /*!
-       * \brief wheel speed filtered with alpha
-       */
-      double wheel_speed_filtered_;
-
-      /*!
-       * \brief specifies the default direction of the wheel
-       */
-      int direction_multiplier_;
-
-      /*!
-       * \brief remembers if the wheel is stalled
-       */
-      int wheel_stuck_;
-
-      /*!
-       * \brief wheel radius scale (based on the default wheel radius in Basekinematics)
-       */
-      double wheel_radius_;
-
-      /*!
-       * \brief Loads wheel's information from the xml description file and param server
-       * @param robot_state The robot's current state
-       * @param config Tiny xml element pointing to this wheel
-       */
-      bool init(pr2_mechanism_model::RobotState *robot_state, ros::NodeHandle &node, std::string link_name);
-
-      /*!
-       * \brief Computes 2d postion of the wheel relative to the center of the base
-       */
-      void updatePosition();
-  };
-
-  /*! \class
-   \brief This class keeps track of the casters
-   */
-  class Caster
-  {
-    public:
-
-      /*!
-       * \brief JointState for this caster joint
-       */
-      pr2_mechanism_model::JointState *joint_;
-
-      /*!
-       * \brief offset from the center of the base
-       */
-      geometry_msgs::Point offset_;
-
-      /*!
-       * \brief name of the link
-       */
-      std::string link_name_;
-
-      /*!
-       * \brief name of the joint
-       */
-      std::string joint_name_;
-
-      //geometry_msgs::Point position_;
-
-      /*!
-       * \brief BaseKinematics to which this caster belongs
-       */
-      BaseKinematics *parent_;
-
-      /*!
-       * \brief the number of child wheels that are attached to this caster
-       */
-      int num_children_;
-
-      /*!
-       * \brief actual caster steer angles
-       */
-      double steer_angle_actual_;
-
-      /*!
-       * \brief actual caster steer angles
-       */
-      double steer_angle_desired_;
-
-      /*!
-       * \brief vector of desired caster steer speeds
-       */
-      double steer_velocity_desired_;
-
-      /*!
-       * \brief stored caster steer angles
-       */
-      double steer_angle_stored_;
-
-      /*!
-       * \brief difference between desired and actual angles of the casters
-       */
-      double caster_position_error_;
-
-      /*!
-       * \brief difference between desired and actual speeds of the casters
-       */
-      double caster_speed_error_;
-
-      /*!
-       * \brief caster speed filtered with alpha
-       */
-      double caster_speed_filtered_;
-
-      /*!
-       * \brief remembers the caster's current speed
-       */
-      double caster_speed_;
-
-      /*!
-       * \brief remembers if the caster is stalled
-       */
-      int caster_stuck_;
-
-      bool init(pr2_mechanism_model::RobotState *robot_state,  ros::NodeHandle &node, std::string link_name);
-  };
-
-  /*! \class
-   \brief This class includes common functions used by the base controller and odometry
-   */
-  class BaseKinematics
-  {
-    public:
-
-      /*!
-       * \brief Loads BaseKinematic's information from the xml description file and param server
-       * @param robot_state The robot's current state
-       * @param config Tiny xml element pointing to its controller
-       * @return Successful init
-       */
-    bool init(pr2_mechanism_model::RobotState *robot_state, ros::NodeHandle &node);
-
-      /*!
-       * \brief Computes 2d postion of every wheel relative to the center of the base
-       */
-      void computeWheelPositions();
-
-      /*!
-       * \brief Computes 2d velocity of a point at relative distance pos to another point with velocity (and rotation (z)) vel
-       * @param pos The position of the object relative to the center of rotation
-       * @param vel Velocity of the center of rotation
-       * @return Velocity at the given point
-       */
-      geometry_msgs::Twist pointVel2D(const geometry_msgs::Point& pos, const geometry_msgs::Twist& vel);
-
-      /*!
-       * \brief remembers everything about the state of the robot
-       */
-      pr2_mechanism_model::RobotState *robot_state_;
-
-      /*!
-       * \brief number of wheels connected to the base
-       */
-      int num_wheels_;
-
-      /*!
-       * \brief number of casters connected to the base
-       */
-      int num_casters_;
-
-      /*!
-       * \brief vector of every wheel attached to the base
-       */
-      std::vector<Wheel> wheel_;
-
-      /*!
-       * \brief vector of every caster attached to the base
-       */
-      std::vector<Caster> caster_;
-
-      /*!
-       * \brief the name of the casters in the xml file
-       */
-      std::string xml_caster_name_;
-
-      /*!
-       * \brief the name of the wheels in the xml file
-       */
-      std::string xml_wheel_name_;
-
-      /*!
-       * \brief name of this BaseKinematics (generally associated with whatever controller is using it)
-       */
-      std::string name_;
-
-      /*!
-       * \brief maximum dT used in computation of interpolated velocity command
-       */
-      double MAX_DT_;
-
-      /*!
-       * \brief Name(string id) of the robot base frame
-       */
-      std::string robot_base_id_;
-  };
-} // namespace
-#endif
+#endif  // PR2_MECHANISM_CONTROLLERS__BASE_KINEMATICS_H

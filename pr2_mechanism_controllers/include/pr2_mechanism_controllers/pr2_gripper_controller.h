@@ -32,89 +32,81 @@
  *  POSSIBILITY OF SUCH DAMAGE.
  *********************************************************************/
 
-#ifndef PR2_GRIPPER_CONTROLLER_H__
-#define PR2_GRIPPER_CONTROLLER_H__
+/* ROS 2 port of Pr2GripperController as a ros2_control controller. The control law is ROS 1's: a
+ * PD on the gap (pid.p, pid.d; Noetic control_toolbox::Pid, see ros1_compat.h) whose effort is
+ * limited to the command's max_effort when that is >= 0. Changes (see the CHANGELOG):
+ *  - the joint is read from and written to ros2_control interfaces (position and velocity state,
+ *    effort command) instead of a pr2_mechanism_model JointState;
+ *  - the command comes in through a RealtimeBuffer instead of a RealtimeBox;
+ *  - the joint must be calibrated: <joint>/calibrated (exported by pr2_ros2_control) is checked on
+ *    activation, which fails if it is not 1 (ROS 1 refused to load), and in every update (ROS 1
+ *    skipped the update; here the effort is set to 0, as ROS 1's controller manager zeroed it);
+ *  - on deactivation the effort is set to 0.
+ */
+#ifndef PR2_MECHANISM_CONTROLLERS__PR2_GRIPPER_CONTROLLER_H
+#define PR2_MECHANISM_CONTROLLERS__PR2_GRIPPER_CONTROLLER_H
 
 /**
-   @class pr2_controller_interface::Pr2GripperController
-   @brief Joint Position Controller
-
-   This class controls positon using a pid loop.
+   @class controller::Pr2GripperController
+   @brief Gripper position controller
 
    @section ROS ROS interface
 
-   @param type Must be "Pr2GripperController"
-   @param joint Name of the joint to control.
-   @param pid Contains the gains for the PID loop around position.  See: control_toolbox::Pid
+   @param joint Name of the joint to control (prismatic: the gripper gap).
+   @param pid Gains of the position PID (pid.p, pid.i, pid.d, pid.i_clamp), as ROS 1 control_toolbox::Pid.
 
    Subscribes to:
 
-   - @b command (std_msgs::Float64) : The joint position to achieve.
+   - @b ~/command (pr2_controllers_msgs/Pr2GripperCommand) : position to achieve, and the effort
+     limit (max_effort < 0: unlimited).
 
-   Publishes:
+   Publishes (every 10th update):
 
-   - @b state (pr2_controllers_msgs::JointControllerState) :
+   - @b ~/state (pr2_controllers_msgs/JointControllerState) :
      Current state of the controller, including pid error and gains.
-
 */
 
-#include <ros/node_handle.h>
+#include <memory>
+#include <string>
 
-#include <pr2_controller_interface/controller.h>
-#include <control_toolbox/pid.h>
-#include <control_toolbox/pid_gains_setter.h>
-#include <boost/scoped_ptr.hpp>
-#include <realtime_tools/realtime_box.h>
-#include <realtime_tools/realtime_publisher.h>
-#include <std_msgs/Float64.h>
+#include <controller_interface/controller_interface.hpp>
+#include <rclcpp/rclcpp.hpp>
+#include <realtime_tools/realtime_buffer.hpp>
+#include <realtime_tools/realtime_publisher.hpp>
 
-#include <pr2_controllers_msgs/JointControllerState.h>
-#include <pr2_controllers_msgs/Pr2GripperCommand.h>
+#include <pr2_controllers_msgs/msg/joint_controller_state.hpp>
+#include <pr2_controllers_msgs/msg/pr2_gripper_command.hpp>
+#include <pr2_mechanism_controllers/ros1_compat.h>
 
 namespace controller
 {
 
-class Pr2GripperController : public pr2_controller_interface::Controller
+class Pr2GripperController : public controller_interface::ControllerInterface
 {
 public:
-
-  Pr2GripperController();
-  ~Pr2GripperController();
-
-  bool init(pr2_mechanism_model::RobotState *robot, ros::NodeHandle &n);
-
-  virtual void starting() {
-    using namespace pr2_controllers_msgs;
-    Pr2GripperCommandPtr c(new Pr2GripperCommand);
-    c->position = joint_state_->position_;
-    c->max_effort = 0.0;
-    command_box_.set(c);
-  }
-
-  /*!
-   * \brief Issues commands to the joint. Should be called at regular intervals
-   */
-  virtual void update();
-
-  pr2_mechanism_model::JointState *joint_state_;
-  realtime_tools::RealtimeBox<pr2_controllers_msgs::Pr2GripperCommandConstPtr> command_box_;
+  controller_interface::CallbackReturn on_init() override;
+  controller_interface::InterfaceConfiguration command_interface_configuration() const override;
+  controller_interface::InterfaceConfiguration state_interface_configuration() const override;
+  controller_interface::CallbackReturn on_configure(const rclcpp_lifecycle::State & previous_state) override;
+  controller_interface::CallbackReturn on_activate(const rclcpp_lifecycle::State & previous_state) override;
+  controller_interface::CallbackReturn on_deactivate(const rclcpp_lifecycle::State & previous_state) override;
+  controller_interface::return_type update(const rclcpp::Time & time, const rclcpp::Duration & period) override;
 
 private:
-  int loop_count_;
-  pr2_mechanism_model::RobotState *robot_;
-  control_toolbox::Pid pid_;
-  ros::Time last_time_;
+  using Command = pr2_controllers_msgs::msg::Pr2GripperCommand;
+  using State = pr2_controllers_msgs::msg::JointControllerState;
 
-  ros::NodeHandle node_;
+  std::string joint_name_;
+  realtime_tools::RealtimeBuffer<Command> command_buffer_;
+  int loop_count_ = 0;
+  Ros1Pid pid_;
+  rclcpp::Time last_time_{0, 0, RCL_ROS_TIME};
 
-  boost::scoped_ptr<
-    realtime_tools::RealtimePublisher<
-      pr2_controllers_msgs::JointControllerState> > controller_state_publisher_ ;
-
-  ros::Subscriber sub_command_;
-  void commandCB(const pr2_controllers_msgs::Pr2GripperCommandConstPtr& msg);
+  rclcpp::Subscription<Command>::SharedPtr sub_command_;
+  rclcpp::Publisher<State>::SharedPtr state_pub_;
+  std::unique_ptr<realtime_tools::RealtimePublisher<State>> controller_state_publisher_;
 };
 
-} // namespace
+}  // namespace controller
 
-#endif
+#endif  // PR2_MECHANISM_CONTROLLERS__PR2_GRIPPER_CONTROLLER_H

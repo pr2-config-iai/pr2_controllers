@@ -13,8 +13,8 @@ find_package(rosidl_default_generators REQUIRED)
 find_package(eigen3_cmake_module REQUIRED)
 find_package(Eigen3 REQUIRED)
 set(THIS_PACKAGE_DEPENDS
-  angles controller_interface geometry_msgs hardware_interface nav_msgs pluginlib rclcpp
-  rclcpp_lifecycle realtime_tools std_msgs tf2_msgs urdf)
+  angles controller_interface geometry_msgs hardware_interface nav_msgs pluginlib
+  pr2_controllers_msgs rclcpp rclcpp_lifecycle realtime_tools std_msgs tf2_msgs urdf)
 foreach(dep IN ITEMS ${THIS_PACKAGE_DEPENDS})
   find_package(${dep} REQUIRED)
 endforeach()
@@ -55,9 +55,26 @@ target_link_libraries(${PROJECT_NAME}_base PUBLIC
   urdf::urdf
   ${geometry_msgs_TARGETS} ${nav_msgs_TARGETS} ${std_msgs_TARGETS} ${tf2_msgs_TARGETS})
 
+add_library(${PROJECT_NAME}_gripper SHARED
+  src/pr2_gripper_controller.cpp
+)
+target_compile_features(${PROJECT_NAME}_gripper PUBLIC cxx_std_17)
+target_include_directories(${PROJECT_NAME}_gripper PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include/${PROJECT_NAME}>)
+target_link_libraries(${PROJECT_NAME}_gripper PUBLIC
+  controller_interface::controller_interface
+  hardware_interface::hardware_interface
+  pluginlib::pluginlib
+  rclcpp::rclcpp
+  rclcpp_lifecycle::rclcpp_lifecycle
+  realtime_tools::realtime_tools
+  urdf::urdf
+  ${pr2_controllers_msgs_TARGETS})
+
 pluginlib_export_plugin_description_file(controller_interface controller_plugins.xml)
 
-install(TARGETS ${PROJECT_NAME}_base EXPORT export_${PROJECT_NAME}
+install(TARGETS ${PROJECT_NAME}_base ${PROJECT_NAME}_gripper EXPORT export_${PROJECT_NAME}
   ARCHIVE DESTINATION lib LIBRARY DESTINATION lib RUNTIME DESTINATION bin)
 install(DIRECTORY include/ DESTINATION include/${PROJECT_NAME})
 

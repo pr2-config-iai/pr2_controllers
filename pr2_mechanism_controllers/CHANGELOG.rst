@@ -4,11 +4,13 @@ Changelog for package pr2_mechanism_controllers
 
 2.0.0 (unreleased)
 ------------------
-* Port to ROS 2 (Jazzy) as ros2_control controllers. Only the base is built:
+* Port to ROS 2 (Jazzy) as ros2_control controllers. The base is built:
   ``pr2_mechanism_controllers/Pr2BaseController2`` and ``pr2_mechanism_controllers/Pr2Odometry``
-  (library ``pr2_mechanism_controllers_base``), plus all messages. Pr2BaseController,
-  CasterController, LaserScannerTrajController, Pr2GripperController, the scripts and the
-  ROS 1 tests are not ported (SetProfile.srv is not generated).
+  (library ``pr2_mechanism_controllers_base``), plus all messages; and the grippers:
+  ``pr2_mechanism_controllers/Pr2GripperController`` (library
+  ``pr2_mechanism_controllers_gripper``). Pr2BaseController, CasterController,
+  LaserScannerTrajController, the scripts and the ROS 1 tests are not ported (SetProfile.srv is
+  not generated).
 * The control and odometry math is ROS 1's (IAI's noetic-devel, with the feedforward terms and
   the wheel PID call order of 2024). Noetic's ``control_toolbox::Pid::computeCommand(error,
   error_dot, dt)`` and ``filters::MultiChannelTransferFunctionFilter`` are reproduced in
@@ -31,6 +33,15 @@ Changelog for package pr2_mechanism_controllers
   the casters are calibrated.
 * As ROS 1's ``starting()``, activation keeps the PID integrals, the velocity filter histories
   and the state publishing time (the first state message goes out on the first update).
+* Pr2GripperController: ROS 1's update (PD on the gap with ``pid.p``/``pid.d``, effort limited to
+  the command's ``max_effort`` when >= 0, state every 10th update, dt since the previous update).
+  Joint position and velocity from state interfaces, effort command; the command
+  (``~/command``, ``pr2_controllers_msgs/Pr2GripperCommand``) through a RealtimeBuffer instead of
+  a RealtimeBox. Activation holds the current position with zero effort, as ROS 1's
+  ``starting()``. It needs ``<joint>/calibrated``: activation fails (lifecycle FAILURE) if the
+  joint is not calibrated (ROS 1 refused to load), and an update with an uncalibrated joint
+  writes 0 (ROS 1 skipped the update; its controller manager had zeroed the effort).
+  Deactivation zeroes the effort.
 * Pr2Odometry: fixed-size SVD (no allocation in the loop); no tf_prefix;
   topics ``~/odom`` (named by odom_frame), ``~/state``, ``~/odometer``; with verbose the
   odometry matrix is filled by its own index (ROS 1 wrote every entry to the iteration index).

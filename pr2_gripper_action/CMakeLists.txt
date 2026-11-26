@@ -1,17 +1,23 @@
-# http://ros.org/doc/groovy/api/catkin/html/user_guide/supposed.html
-cmake_minimum_required(VERSION 2.8.3)
+cmake_minimum_required(VERSION 3.8)
 project(pr2_gripper_action)
 
-# Load catkin and all dependencies required for this package
-find_package(catkin REQUIRED COMPONENTS roscpp actionlib_msgs actionlib pr2_mechanism_controllers robot_mechanism_controllers pr2_controllers_msgs pr2_mechanism_model)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  add_compile_options(-Wall -Wextra -Wno-unused-parameter)
+endif()
 
-find_package(Boost REQUIRED COMPONENTS thread)
-include_directories(${Boost_INCLUDE_DIRS} ${catkin_INCLUDE_DIRS})
-
-catkin_package()
+find_package(ament_cmake REQUIRED)
+find_package(pr2_controllers_msgs REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(rclcpp_action REQUIRED)
 
 add_executable(pr2_gripper_action src/pr2_gripper_action.cpp)
-target_link_libraries(pr2_gripper_action ${Boost_LIBRARIES} ${catkin_LIBRARIES})
+target_compile_features(pr2_gripper_action PUBLIC cxx_std_17)
+target_link_libraries(pr2_gripper_action
+  rclcpp::rclcpp
+  rclcpp_action::rclcpp_action
+  ${pr2_controllers_msgs_TARGETS})
 
 install(TARGETS pr2_gripper_action
-   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
+  DESTINATION lib/${PROJECT_NAME})
+
+ament_package()

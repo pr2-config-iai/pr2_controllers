@@ -4,10 +4,10 @@
   <name>pr2_mechanism_controllers</name>
   <version>2.0.0</version>
   <description>
-    Controllers for specific mechanisms of the PR2. ROS 2 port (ros2_control): only the base,
-    Pr2BaseController2 and Pr2Odometry, with the messages they publish. The other ROS 1 controllers
-    (Pr2BaseController, CasterController, LaserScannerTrajController, Pr2GripperController) are not
-    built.
+    Controllers for specific mechanisms of the PR2. ROS 2 port (ros2_control): the base
+    (Pr2BaseController2 and Pr2Odometry, with the messages they publish) and the grippers
+    (Pr2GripperController). The other ROS 1 controllers (Pr2BaseController, CasterController,
+    LaserScannerTrajController) are not built.
   </description>
   <maintainer email="ros-orphaned-packages@googlegroups.com">ROS Orphaned Package Maintainers</maintainer>
   <license>BSD</license>
@@ -29,6 +29,7 @@
   <depend>hardware_interface</depend>
   <depend>nav_msgs</depend>
   <depend>pluginlib</depend>
+  <depend>pr2_controllers_msgs</depend>
   <depend>rclcpp</depend>
   <depend>rclcpp_lifecycle</depend>
   <depend>realtime_tools</depend>

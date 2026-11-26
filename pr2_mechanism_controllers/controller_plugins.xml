@@ -1,8 +1,15 @@
-<library path="pr2_mechanism_controllers_base">
-  <class name="pr2_mechanism_controllers/Pr2BaseController2" type="controller::Pr2BaseController2" base_class_type="controller_interface::ControllerInterface">
-    <description>ROS 1 Pr2BaseController2: caster steering and wheel speed control of the PR2 base from a Twist on ~/command.</description>
-  </class>
-  <class name="pr2_mechanism_controllers/Pr2Odometry" type="controller::Pr2Odometry" base_class_type="controller_interface::ControllerInterface">
-    <description>ROS 1 Pr2Odometry: base velocity from the casters and wheels by iterative least squares, published as nav_msgs/Odometry on ~/odom.</description>
-  </class>
-</library>
+<class_libraries>
+  <library path="pr2_mechanism_controllers_base">
+    <class name="pr2_mechanism_controllers/Pr2BaseController2" type="controller::Pr2BaseController2" base_class_type="controller_interface::ControllerInterface">
+      <description>ROS 1 Pr2BaseController2: caster steering and wheel speed control of the PR2 base from a Twist on ~/command.</description>
+    </class>
+    <class name="pr2_mechanism_controllers/Pr2Odometry" type="controller::Pr2Odometry" base_class_type="controller_interface::ControllerInterface">
+      <description>ROS 1 Pr2Odometry: base velocity from the casters and wheels by iterative least squares, published as nav_msgs/Odometry on ~/odom.</description>
+    </class>
+  </library>
+  <library path="pr2_mechanism_controllers_gripper">
+    <class name="pr2_mechanism_controllers/Pr2GripperController" type="controller::Pr2GripperController" base_class_type="controller_interface::ControllerInterface">
+      <description>ROS 1 Pr2GripperController: PD on the gripper gap with an effort limit, from a pr2_controllers_msgs/Pr2GripperCommand on ~/command.</description>
+    </class>
+  </library>
+</class_libraries>

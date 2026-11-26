@@ -1,34 +1,27 @@
-<package>
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
   <name>pr2_gripper_action</name>
-  <version>1.10.18</version>
+  <version>2.0.0</version>
   <description>The pr2_gripper_action provides an action interface for using the
   gripper. Users can specify what position to move to (while limiting the
   force) and the action will report success when the position is reached or
-  failure when the gripper cannot move any longer.</description>
+  failure when the gripper cannot move any longer. ROS 2 port (rclcpp_action).</description>
   <maintainer email="ros-orphaned-packages@googlegroups.com">ROS Orphaned Package Maintainers</maintainer>
 
   <license>BSD</license>
 
   <url type="website">http://ros.org/wiki/pr2_gripper_action</url>
-  <!-- <url type="bugtracker"></url> -->
 
   <author>Stuart Glaser</author>
 
-  <buildtool_depend>catkin</buildtool_depend>
+  <buildtool_depend>ament_cmake</buildtool_depend>
 
-  <build_depend>roscpp</build_depend>
-  <build_depend>actionlib_msgs</build_depend>
-  <build_depend>actionlib</build_depend>
-  <build_depend>pr2_mechanism_controllers</build_depend>
-  <build_depend>robot_mechanism_controllers</build_depend>
-  <build_depend>pr2_controllers_msgs</build_depend>
-  <build_depend>pr2_mechanism_model</build_depend>
+  <depend>pr2_controllers_msgs</depend>
+  <depend>rclcpp</depend>
+  <depend>rclcpp_action</depend>
 
-  <run_depend>roscpp</run_depend>
-  <run_depend>actionlib_msgs</run_depend>
-  <run_depend>actionlib</run_depend>
-  <run_depend>pr2_mechanism_controllers</run_depend>
-  <run_depend>robot_mechanism_controllers</run_depend>
-  <run_depend>pr2_controllers_msgs</run_depend>
-  <run_depend>pr2_mechanism_model</run_depend>
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
 </package>

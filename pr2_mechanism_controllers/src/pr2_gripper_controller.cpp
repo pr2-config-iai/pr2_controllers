@@ -32,126 +32,170 @@
  *  POSSIBILITY OF SUCH DAMAGE.
  *********************************************************************/
 
+/* ROS 2 port, see pr2_gripper_controller.h. update() is ROS 1's, with the joint read from the
+ * interfaces first and the effort written to them after.
+ */
 #include "pr2_mechanism_controllers/pr2_gripper_controller.h"
-#include "angles/angles.h"
-#include "pluginlib/class_list_macros.hpp"
 
-PLUGINLIB_EXPORT_CLASS( controller::Pr2GripperController, pr2_controller_interface::Controller)
+#include <algorithm>
 
-using namespace std;
+#include <pluginlib/class_list_macros.hpp>
+#include <urdf/model.h>
 
-namespace controller {
-
-Pr2GripperController::Pr2GripperController()
-: joint_state_(NULL),
-  loop_count_(0), robot_(NULL), last_time_(0)
+namespace controller
 {
+
+namespace
+{
+// State interface order (state_interface_configuration).
+constexpr size_t POSITION = 0, VELOCITY = 1, CALIBRATED = 2;
+}  // namespace
+
+controller_interface::CallbackReturn Pr2GripperController::on_init()
+{
+  try {
+    auto_declare<std::string>("joint", "");
+  } catch (const std::exception & e) {
+    RCLCPP_ERROR(get_node()->get_logger(), "Exception while declaring parameters: %s", e.what());
+    return controller_interface::CallbackReturn::ERROR;
+  }
+  return controller_interface::CallbackReturn::SUCCESS;
 }
 
-Pr2GripperController::~Pr2GripperController()
+controller_interface::CallbackReturn Pr2GripperController::on_configure(const rclcpp_lifecycle::State &)
 {
-  sub_command_.shutdown();
+  auto node = get_node();
+  auto logger = node->get_logger();
+
+  joint_name_ = node->get_parameter("joint").as_string();
+  if (joint_name_.empty()) {
+    RCLCPP_ERROR(logger, "No joint given (namespace: %s)", node->get_fully_qualified_name());
+    return controller_interface::CallbackReturn::ERROR;
+  }
+  urdf::Model model;
+  if (!model.initString(get_robot_description())) {
+    RCLCPP_ERROR(logger, "Could not parse the robot description");
+    return controller_interface::CallbackReturn::ERROR;
+  }
+  auto joint = model.getJoint(joint_name_);
+  if (!joint) {
+    RCLCPP_ERROR(logger, "Could not find joint named \"%s\" (namespace: %s)", joint_name_.c_str(),
+                 node->get_fully_qualified_name());
+    return controller_interface::CallbackReturn::ERROR;
+  }
+  if (joint->type != urdf::Joint::PRISMATIC) {
+    RCLCPP_ERROR(logger, "The joint \"%s\" was not prismatic (namespace: %s)", joint_name_.c_str(),
+                 node->get_fully_qualified_name());
+    return controller_interface::CallbackReturn::ERROR;
+  }
+
+  if (!pid_.init(node, "pid")) {
+    RCLCPP_ERROR(logger, "Could not initialize the pid (no pid.p)");
+    return controller_interface::CallbackReturn::ERROR;
+  }
+
+  state_pub_ = node->create_publisher<State>("~/state", 1);
+  controller_state_publisher_ = std::make_unique<realtime_tools::RealtimePublisher<State>>(state_pub_);
+
+  sub_command_ = node->create_subscription<Command>(
+    "~/command", rclcpp::QoS(1),
+    [this](const Command::SharedPtr msg) { command_buffer_.writeFromNonRT(*msg); });
+
+  RCLCPP_INFO(logger, "Joint %s, p %g, i %g, d %g", joint_name_.c_str(), pid_.p_gain, pid_.i_gain, pid_.d_gain);
+  return controller_interface::CallbackReturn::SUCCESS;
 }
 
-bool Pr2GripperController::init(pr2_mechanism_model::RobotState *robot, ros::NodeHandle &n)
+controller_interface::InterfaceConfiguration Pr2GripperController::command_interface_configuration() const
 {
-  assert(robot);
-  node_ = n;
-  robot_ = robot;
-
-  std::string joint_name;
-  if (!node_.getParam("joint", joint_name)) {
-    ROS_ERROR("No joint given (namespace: %s)", node_.getNamespace().c_str());
-    return false;
-  }
-  if (!(joint_state_ = robot_->getJointState(joint_name)))
-  {
-    ROS_ERROR("Could not find joint named \"%s\" (namespace: %s)",
-              joint_name.c_str(), node_.getNamespace().c_str());
-    return false;
-  }
-  if (joint_state_->joint_->type != urdf::Joint::PRISMATIC)
-  {
-    ROS_ERROR("The joint \"%s\" was not prismatic (namespace: %s)",
-              joint_name.c_str(), node_.getNamespace().c_str());
-    return false;
-  }
-
-  if (!joint_state_->calibrated_)
-  {
-    ROS_ERROR("Joint %s is not calibrated (namespace: %s)",
-              joint_state_->joint_->name.c_str(), node_.getNamespace().c_str());
-    return false;
-  }
-
-  if (!pid_.init(ros::NodeHandle(node_, "pid")))
-    return false;
-
-  controller_state_publisher_.reset(
-    new realtime_tools::RealtimePublisher<pr2_controllers_msgs::JointControllerState>
-    (node_, "state", 1));
-
-  sub_command_ = node_.subscribe<pr2_controllers_msgs::Pr2GripperCommand>(
-    "command", 1, &Pr2GripperController::commandCB, this);
-
-  return true;
+  controller_interface::InterfaceConfiguration config;
+  config.type = controller_interface::interface_configuration_type::INDIVIDUAL;
+  config.names.push_back(joint_name_ + "/effort");
+  return config;
 }
 
-void Pr2GripperController::update()
+controller_interface::InterfaceConfiguration Pr2GripperController::state_interface_configuration() const
 {
-  if (!joint_state_->calibrated_)
-    return;
+  controller_interface::InterfaceConfiguration config;
+  config.type = controller_interface::interface_configuration_type::INDIVIDUAL;
+  config.names.push_back(joint_name_ + "/position");
+  config.names.push_back(joint_name_ + "/velocity");
+  // ROS 1 refused to load and skipped updates with an uncalibrated joint; the hardware exports the flag.
+  config.names.push_back(joint_name_ + "/calibrated");
+  return config;
+}
 
-  assert(robot_ != NULL);
+controller_interface::CallbackReturn Pr2GripperController::on_activate(const rclcpp_lifecycle::State &)
+{
+  // A missing value (NaN) counts as not calibrated.
+  if (!(state_interfaces_[CALIBRATED].get_optional().value_or(0.0) >= 0.5)) {
+    RCLCPP_ERROR(get_node()->get_logger(), "Joint %s is not calibrated (namespace: %s)", joint_name_.c_str(),
+                 get_node()->get_fully_qualified_name());
+    // FAILURE, not ERROR: the controller stays inactive and can be activated once calibrated.
+    return controller_interface::CallbackReturn::FAILURE;
+  }
+  // ROS 1 starting(): hold the current position with zero effort until a command arrives.
+  Command c;
+  c.position = state_interfaces_[POSITION].get_optional().value_or(0.0);
+  c.max_effort = 0.0;
+  command_buffer_.writeFromNonRT(c);
+  return controller_interface::CallbackReturn::SUCCESS;
+}
+
+controller_interface::CallbackReturn Pr2GripperController::on_deactivate(const rclcpp_lifecycle::State &)
+{
+  (void)command_interfaces_[0].set_value(0.0);
+  return controller_interface::CallbackReturn::SUCCESS;
+}
+
+controller_interface::return_type Pr2GripperController::update(const rclcpp::Time & time, const rclcpp::Duration &)
+{
+  if (!(state_interfaces_[CALIBRATED].get_optional().value_or(0.0) >= 0.5)) {
+    (void)command_interfaces_[0].set_value(0.0);
+    return controller_interface::return_type::OK;
+  }
+  const double position = state_interfaces_[POSITION].get_optional().value_or(0.0);
+  const double velocity = state_interfaces_[VELOCITY].get_optional().value_or(0.0);
+
   double error(0);
-  ros::Time time = robot_->getTime();
-  assert(joint_state_->joint_);
-  ros::Duration dt = time - last_time_;
+  // As ROS 1: the time since the previous update, from 0 for the first one (only the integral uses it).
+  const double dt = (time - rclcpp::Time(last_time_.nanoseconds(), time.get_clock_type())).seconds();
 
-  pr2_controllers_msgs::Pr2GripperCommandConstPtr command;
-  command_box_.get(command);
-  assert(command);
+  const Command * command = command_buffer_.readFromRT();
 
   // Computes the position error
-  error = command->position - joint_state_->position_;
+  error = command->position - position;
 
   // Sets the effort (limited)
-  double effort = pid_.computeCommand(error, 0.0 - joint_state_->velocity_, dt);
-  if (command->max_effort >= 0.0)
-  {
+  double effort = pid_.computeCommand(error, 0.0 - velocity, dt);
+  if (command->max_effort >= 0.0) {
     effort = std::max(-command->max_effort, std::min(effort, command->max_effort));
   }
-  joint_state_->commanded_effort_ = effort;
+  (void)command_interfaces_[0].set_value(effort);
 
-  if(loop_count_ % 10 == 0)
-  {
-    if(controller_state_publisher_ && controller_state_publisher_->trylock())
-    {
-      controller_state_publisher_->msg_.header.stamp = time;
-      controller_state_publisher_->msg_.set_point = command->position;
-      controller_state_publisher_->msg_.process_value = joint_state_->position_;
-      controller_state_publisher_->msg_.process_value_dot = joint_state_->velocity_;
-      controller_state_publisher_->msg_.error = error;
-      controller_state_publisher_->msg_.time_step = dt.toSec();
-      controller_state_publisher_->msg_.command = effort;
-
-      double dummy;
-      pid_.getGains(controller_state_publisher_->msg_.p,
-                    controller_state_publisher_->msg_.i,
-                    controller_state_publisher_->msg_.d,
-                    controller_state_publisher_->msg_.i_clamp,
-                    dummy);
+  if (loop_count_ % 10 == 0) {
+    if (controller_state_publisher_ && controller_state_publisher_->trylock()) {
+      auto & m = controller_state_publisher_->msg_;
+      m.header.stamp = time;
+      m.set_point = command->position;
+      m.process_value = position;
+      m.process_value_dot = velocity;
+      m.error = error;
+      m.time_step = dt;
+      m.command = effort;
+      // ROS 1 getGains(p, i, d, i_max, i_min): i_clamp is i_max.
+      m.p = pid_.p_gain;
+      m.i = pid_.i_gain;
+      m.d = pid_.d_gain;
+      m.i_clamp = pid_.i_max;
       controller_state_publisher_->unlockAndPublish();
     }
   }
   loop_count_++;
 
   last_time_ = time;
+  return controller_interface::return_type::OK;
 }
 
-void Pr2GripperController::commandCB(const pr2_controllers_msgs::Pr2GripperCommandConstPtr& msg)
-{
-  command_box_.set(msg);
-}
+}  // namespace controller
 
-}
+PLUGINLIB_EXPORT_CLASS(controller::Pr2GripperController, controller_interface::ControllerInterface)

@@ -29,72 +29,86 @@
 
 // Author: Stuart Glaser
 
-#include "ros/ros.h"
+/* ROS 2 port (rclcpp_action). The logic is ROS 1's. ROS 2 actions have no PREEMPTED status and a
+ * server can only cancel a goal its client asked to cancel, so:
+ *  - a goal replaced by a new one, or dropped because the controller tracks another setpoint,
+ *    ends ABORTED (ROS 1: PREEMPTED, through setCanceled);
+ *  - a cancel request is accepted for the active goal only (ROS 1 also sent the stop command when
+ *    a goal that had already finished was cancelled; ROS 2 does not pass such requests on); the
+ *    stop command goes out at once, the goal is marked CANCELED right after the request is answered;
+ *  - after the setpoint check drops a goal, that state message is not evaluated further (ROS 1
+ *    went on to try to finish the goal again, which actionlib refused; rclcpp_action would throw).
+ */
+#include <chrono>
+#include <memory>
 
-#include <boost/bind.hpp>
+#include <rclcpp/rclcpp.hpp>
+#include <rclcpp_action/rclcpp_action.hpp>
 
-#include <actionlib/server/action_server.h>
-#include <pr2_controllers_msgs/JointControllerState.h>
-#include <pr2_controllers_msgs/Pr2GripperCommand.h>
-#include <pr2_controllers_msgs/Pr2GripperCommandAction.h>
+#include <pr2_controllers_msgs/action/pr2_gripper_command.hpp>
+#include <pr2_controllers_msgs/msg/joint_controller_state.hpp>
+#include <pr2_controllers_msgs/msg/pr2_gripper_command.hpp>
 
-class Pr2GripperAction
+using namespace std::chrono_literals;
+
+class Pr2GripperAction : public rclcpp::Node
 {
 private:
-  typedef actionlib::ActionServer<pr2_controllers_msgs::Pr2GripperCommandAction> GAS;
-  typedef GAS::GoalHandle GoalHandle;
+  using Action = pr2_controllers_msgs::action::Pr2GripperCommand;
+  using GoalHandle = rclcpp_action::ServerGoalHandle<Action>;
+  using GoalHandlePtr = std::shared_ptr<GoalHandle>;
+  using ControllerState = pr2_controllers_msgs::msg::JointControllerState;
+  using Command = pr2_controllers_msgs::msg::Pr2GripperCommand;
+
 public:
-  Pr2GripperAction(ros::NodeHandle &n) :
-    node_(n),
-    action_server_(node_, "gripper_action",
-                   boost::bind(&Pr2GripperAction::goalCB, this, _1),
-                   boost::bind(&Pr2GripperAction::cancelCB, this, _1),
-                   false),
+  Pr2GripperAction() :
+    rclcpp::Node("gripper_action_node"),
     has_active_goal_(false)
   {
-    ros::NodeHandle pn("~");
+    goal_threshold_ = declare_parameter("goal_threshold", 0.01);
+    stall_velocity_threshold_ = declare_parameter("stall_velocity_threshold", 1e-6);
+    stall_timeout_ = declare_parameter("stall_timeout", 0.1);
 
-    pn.param("goal_threshold", goal_threshold_, 0.01);
-    pn.param("stall_velocity_threshold", stall_velocity_threshold_, 1e-6);
-    pn.param("stall_timeout", stall_timeout_, 0.1);
+    pub_controller_command_ = create_publisher<Command>("command", 1);
+    sub_controller_state_ = create_subscription<ControllerState>(
+      "state", 1, [this](ControllerState::ConstSharedPtr msg) { controllerStateCB(msg); });
 
-    pub_controller_command_ =
-      node_.advertise<pr2_controllers_msgs::Pr2GripperCommand>("command", 1);
-    sub_controller_state_ =
-      node_.subscribe("state", 1, &Pr2GripperAction::controllerStateCB, this);
+    watchdog_timer_ = rclcpp::create_timer(this, get_clock(), 1s, [this]() { watchdog(); });
 
-    watchdog_timer_ = node_.createTimer(ros::Duration(1.0), &Pr2GripperAction::watchdog, this);
-    action_server_.start();
-  }
+    // Finishes a cancelled goal once the cancel request has been answered (see cancelCB).
+    cancel_timer_ = create_wall_timer(1ms, [this]() { finishCancel(); });
+    cancel_timer_->cancel();
 
-  ~Pr2GripperAction()
-  {
-    pub_controller_command_.shutdown();
-    sub_controller_state_.shutdown();
-    watchdog_timer_.stop();
+    action_server_ = rclcpp_action::create_server<Action>(
+      this, "gripper_action",
+      [](const rclcpp_action::GoalUUID &, std::shared_ptr<const Action::Goal>) {
+        return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
+      },
+      [this](const GoalHandlePtr gh) { return cancelCB(gh); },
+      [this](const GoalHandlePtr gh) { goalCB(gh); });
   }
 
 private:
-
-  ros::NodeHandle node_;
-  GAS action_server_;
-  ros::Publisher pub_controller_command_;
-  ros::Subscriber sub_controller_state_;
-  ros::Timer watchdog_timer_;
+  rclcpp_action::Server<Action>::SharedPtr action_server_;
+  rclcpp::Publisher<Command>::SharedPtr pub_controller_command_;
+  rclcpp::Subscription<ControllerState>::SharedPtr sub_controller_state_;
+  rclcpp::TimerBase::SharedPtr watchdog_timer_;
+  rclcpp::TimerBase::SharedPtr cancel_timer_;
 
   bool has_active_goal_;
-  GoalHandle active_goal_;
-  ros::Time goal_received_;
+  GoalHandlePtr active_goal_;
+  GoalHandlePtr canceling_goal_;
+  rclcpp::Time goal_received_;
 
   double min_error_seen_;
   double goal_threshold_;
   double stall_velocity_threshold_;
   double stall_timeout_;
-  ros::Time last_movement_time_;
+  rclcpp::Time last_movement_time_;
 
-  void watchdog(const ros::TimerEvent &e)
+  void watchdog()
   {
-    ros::Time now = ros::Time::now();
+    rclcpp::Time now = this->now();
 
     // Aborts the active goal if the controller does not appear to be active.
     if (has_active_goal_)
@@ -103,109 +117,121 @@ private:
       if (!last_controller_state_)
       {
         should_abort = true;
-        ROS_WARN("Aborting goal because we have never heard a controller state message.");
+        RCLCPP_WARN(get_logger(), "Aborting goal because we have never heard a controller state message.");
       }
-      else if ((now - last_controller_state_->header.stamp) > ros::Duration(5.0))
+      else if ((now - rclcpp::Time(last_controller_state_->header.stamp, now.get_clock_type())) >
+               rclcpp::Duration(5s))
       {
         should_abort = true;
-        ROS_WARN("Aborting goal because we haven't heard from the controller in %.3lf seconds",
-                 (now - last_controller_state_->header.stamp).toSec());
+        RCLCPP_WARN(get_logger(), "Aborting goal because we haven't heard from the controller in %.3lf seconds",
+                    (now - rclcpp::Time(last_controller_state_->header.stamp, now.get_clock_type())).seconds());
       }
 
       if (should_abort)
       {
         // Marks the current goal as aborted.
-        active_goal_.setAborted();
+        active_goal_->abort(std::make_shared<Action::Result>());
         has_active_goal_ = false;
       }
     }
   }
 
-  void goalCB(GoalHandle gh)
+  void goalCB(GoalHandlePtr gh)
   {
     // Cancels the currently active goal.
     if (has_active_goal_)
     {
-      // Marks the current goal as canceled.
-      active_goal_.setCanceled();
+      // Marks the current goal as aborted (ROS 1: preempted).
+      active_goal_->abort(std::make_shared<Action::Result>());
       has_active_goal_ = false;
     }
 
-    gh.setAccepted();
     active_goal_ = gh;
     has_active_goal_ = true;
-    goal_received_ = ros::Time::now();
+    goal_received_ = now();
     min_error_seen_ = 1e10;
 
     // Sends the command along to the controller.
-    pub_controller_command_.publish(active_goal_.getGoal()->command);
-    last_movement_time_ = ros::Time::now();
+    pub_controller_command_->publish(active_goal_->get_goal()->command);
+    last_movement_time_ = now();
   }
 
-  void cancelCB(GoalHandle gh)
+  rclcpp_action::CancelResponse cancelCB(GoalHandlePtr gh)
   {
-    if (active_goal_ == gh)
+    if (has_active_goal_ && active_goal_->get_goal_id() == gh->get_goal_id())
     {
       // Stops the controller.
       if (last_controller_state_)
       {
-        pr2_controllers_msgs::Pr2GripperCommand stop;
+        Command stop;
         stop.position = last_controller_state_->process_value;
         stop.max_effort = 0.0;
-        pub_controller_command_.publish(stop);
+        pub_controller_command_->publish(stop);
       }
 
-      // Marks the current goal as canceled.
-      active_goal_.setCanceled();
+      // Marks the current goal as canceled once rclcpp_action has moved it to CANCELING.
       has_active_goal_ = false;
+      canceling_goal_ = gh;
+      cancel_timer_->reset();
+      return rclcpp_action::CancelResponse::ACCEPT;
     }
+    return rclcpp_action::CancelResponse::REJECT;
   }
 
+  void finishCancel()
+  {
+    cancel_timer_->cancel();
+    if (canceling_goal_ && canceling_goal_->is_canceling())
+    {
+      canceling_goal_->canceled(std::make_shared<Action::Result>());
+    }
+    canceling_goal_.reset();
+  }
 
-
-  pr2_controllers_msgs::JointControllerStateConstPtr last_controller_state_;
-  void controllerStateCB(const pr2_controllers_msgs::JointControllerStateConstPtr &msg)
+  ControllerState::ConstSharedPtr last_controller_state_;
+  void controllerStateCB(ControllerState::ConstSharedPtr msg)
   {
     last_controller_state_ = msg;
-    ros::Time now = ros::Time::now();
+    rclcpp::Time now = this->now();
 
     if (!has_active_goal_)
       return;
 
     // Ensures that the controller is tracking my setpoint.
-    if (fabs(msg->set_point - active_goal_.getGoal()->command.position) > goal_threshold_)
+    if (fabs(msg->set_point - active_goal_->get_goal()->command.position) > goal_threshold_)
     {
-      if (now - goal_received_ < ros::Duration(1.0))
+      if (now - goal_received_ < rclcpp::Duration(1s))
       {
         return;
       }
       else
       {
-        ROS_ERROR("Cancelling goal: Controller is trying to achieve a different setpoint.");
-        active_goal_.setCanceled();
+        RCLCPP_ERROR(get_logger(), "Cancelling goal: Controller is trying to achieve a different setpoint.");
+        active_goal_->abort(std::make_shared<Action::Result>());
         has_active_goal_ = false;
+        return;
       }
     }
 
 
-    pr2_controllers_msgs::Pr2GripperCommandFeedback feedback;
-    feedback.position = msg->process_value;
-    feedback.effort = msg->command;
-    feedback.reached_goal = false;
-    feedback.stalled = false;
+    auto feedback = std::make_shared<Action::Feedback>();
+    feedback->position = msg->process_value;
+    feedback->effort = msg->command;
+    feedback->reached_goal = false;
+    feedback->stalled = false;
 
-    pr2_controllers_msgs::Pr2GripperCommandResult result;
-    result.position = msg->process_value;
-    result.effort = msg->command;
-    result.reached_goal = false;
-    result.stalled = false;
+    auto result = std::make_shared<Action::Result>();
+    result->position = msg->process_value;
+    result->effort = msg->command;
+    result->reached_goal = false;
+    result->stalled = false;
 
-    if (fabs(msg->process_value - active_goal_.getGoal()->command.position) < goal_threshold_)
+    if (fabs(msg->process_value - active_goal_->get_goal()->command.position) < goal_threshold_)
     {
-      feedback.reached_goal = true;
+      feedback->reached_goal = true;
 
-      result.reached_goal = true;
-      active_goal_.setSucceeded(result);
+      result->reached_goal = true;
+      active_goal_->succeed(result);
       has_active_goal_ = false;
     }
     else
@@ -213,30 +239,30 @@ private:
       // Determines if the gripper has stalled.
       if (fabs(msg->process_value_dot) > stall_velocity_threshold_)
       {
-        last_movement_time_ = ros::Time::now();
+        last_movement_time_ = this->now();
       }
-      else if ((ros::Time::now() - last_movement_time_).toSec() > stall_timeout_ &&
-               active_goal_.getGoal()->command.max_effort != 0.0)
+      else if ((this->now() - last_movement_time_).seconds() > stall_timeout_ &&
+               active_goal_->get_goal()->command.max_effort != 0.0)
       {
-        feedback.stalled = true;
+        feedback->stalled = true;
 
-        result.stalled = true;
-        active_goal_.setAborted(result);
+        result->stalled = true;
+        active_goal_->abort(result);
         has_active_goal_ = false;
       }
     }
-    active_goal_.publishFeedback(feedback);
+    active_goal_->publish_feedback(feedback);
   }
 };
 
 
 int main(int argc, char** argv)
 {
-  ros::init(argc, argv, "gripper_action_node");
-  ros::NodeHandle node;
-  Pr2GripperAction jte(node);
+  rclcpp::init(argc, argv);
+  auto node = std::make_shared<Pr2GripperAction>();
 
-  ros::spin();
+  rclcpp::spin(node);
 
+  rclcpp::shutdown();
   return 0;
 }

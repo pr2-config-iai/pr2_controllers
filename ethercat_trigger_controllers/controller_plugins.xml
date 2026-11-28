@@ -1,5 +1,11 @@
-<library path="lib/libethercat_trigger_controllers" >
-  <class name="ethercat_trigger_controllers/MultiTriggerController" type="controller::MultiTriggerController" base_class_type="pr2_controller_interface::Controller" />
-  <class name="ethercat_trigger_controllers/TriggerController" type="controller::TriggerController" base_class_type="pr2_controller_interface::Controller" />
-  <class name="ethercat_trigger_controllers/ProjectorController" type="controller::ProjectorController" base_class_type="pr2_controller_interface::Controller" />
+<library path="ethercat_trigger_controllers">
+  <class name="ethercat_trigger_controllers/MultiTriggerController" type="controller::MultiTriggerController" base_class_type="controller_interface::ControllerInterface">
+    <description>Periodic waveforms with any number of transitions on a digital output.</description>
+  </class>
+  <class name="ethercat_trigger_controllers/TriggerController" type="controller::TriggerController" base_class_type="controller_interface::ControllerInterface">
+    <description>Periodic pulses or a rectangular wave on a digital output.</description>
+  </class>
+  <class name="ethercat_trigger_controllers/ProjectorController" type="controller::ProjectorController" base_class_type="controller_interface::ControllerInterface">
+    <description>Enables the texture projector and sets its current.</description>
+  </class>
 </library>

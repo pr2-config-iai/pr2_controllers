@@ -1,4 +1,3 @@
-
 /*********************************************************************
  * Software License Agreement (BSD License)
  *
@@ -32,217 +31,72 @@
  *  ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
  *  POSSIBILITY OF SUCH DAMAGE.
  *********************************************************************/
-#ifndef TRIGGER_CONTROLLER_H
-#define TRIGGER_CONTROLLER_H
 
-#include <ros/node_handle.h>
-#include <pr2_controller_interface/controller.h>
-#include <pr2_mechanism_model/robot.h>
-#include <ethercat_trigger_controllers/SetWaveform.h>
-#include <realtime_tools/realtime_publisher.h>
-#include <std_msgs/Header.h>
-#include <boost/scoped_ptr.hpp>
+#ifndef ETHERCAT_TRIGGER_CONTROLLERS__TRIGGER_CONTROLLER_H_
+#define ETHERCAT_TRIGGER_CONTROLLERS__TRIGGER_CONTROLLER_H_
+
+#include <memory>
+#include <mutex>
+#include <string>
+
+#include <controller_interface/controller_interface.hpp>
+#include <realtime_tools/realtime_publisher.hpp>
+#include <std_msgs/msg/header.hpp>
+
+#include "ethercat_trigger_controllers/srv/set_waveform.hpp"
 
 /** @class TriggerController
   * @brief Allows periodic triggering of cameras through the digital output
   * pin of the motor controller boards.
   *
+  * Parameters: actuator (the <gpio> of the <ros2_control> block), rep_rate, phase, duty_cycle,
+  * active_low, running, pulsed. There are three operating modes:
+  * Constant: (running = 0)
+  *   active_low sets the constant output value
+  * Pulsed: (running = 1, pulsed = 1)
+  *   active_low sets resting output value
+  *   With rate rep_rate (Hz), the output is inverted for one cycle. The pulse is delayed using
+  *   phase varying from 0 to 1.
+  * Rectangular: (running = 1, pulsed = 0)
+  *   Rectangular wave with duty cycle set by duty_cycle (0 to 1), rate rep_rate (Hz), goes to
+  *   !active_low at instant determined by phase.
   */
 
 namespace controller
 {
-typedef ethercat_trigger_controllers::SetWaveform::Request trigger_configuration;
+typedef ethercat_trigger_controllers::srv::SetWaveform::Request trigger_configuration;
 
-class TriggerControllerNode;
-
-class TriggerController : public pr2_controller_interface::Controller
+class TriggerController : public controller_interface::ControllerInterface
 {
 public:
-  TriggerController();
+  controller_interface::InterfaceConfiguration command_interface_configuration() const override;
+  controller_interface::InterfaceConfiguration state_interface_configuration() const override;
+  controller_interface::CallbackReturn on_init() override;
+  controller_interface::CallbackReturn on_configure(const rclcpp_lifecycle::State &previous_state) override;
+  controller_interface::CallbackReturn on_activate(const rclcpp_lifecycle::State &previous_state) override;
+  controller_interface::return_type update(const rclcpp::Time &time, const rclcpp::Duration &period) override;
 
-  ~TriggerController();
-
-  void update();
-
-  bool init(pr2_mechanism_model::RobotState *robot, ros::NodeHandle &n);
-
-  /**
-   * \brief Convert time to an unrolled phase (in cycles).
-   *
-   * At time 0, the unrolled phase is equal to -config.phase. Thereafter,
-   * phase increases at a rate of 1/config.rep_rate.
-   *
-   * \param t Time for which the phase should be evaluated.
-   *
-   * \param config Trigger configuration for which the phase should be evaluated.
-   *
-   * \return Unrolled phase in cycles.
-   */
-
+  //! Convert time to an unrolled phase (in cycles): -config.phase at time 0, then rep_rate per second.
   static double getTick(double t, trigger_configuration const &config)
   {
-    return  t * config.rep_rate - config.phase;
-  }
-
-  /**
-   * \brief Convert time to an unrolled phase (in cycles).
-   *
-   * At time 0, the unrolled phase is equal to -config.phase. Thereafter,
-   * phase increases at a rate of 1/config.rep_rate. This function returns
-   * the unrolled phase.
-   *
-   * \param t Time for which the phase should be evaluated.
-   *
-   * \param config Trigger configuration for which the phase should be evaluated.
-   *
-   * \return Unrolled phase in cycles.
-   */
-
-  static double getTick(const ros::Time &t, trigger_configuration const &config)
-  {
-    return getTick(t.toSec(), config);
-  }
-
-  /**
-   * \brief Gets the ros::Time at which a cycle starts.
-   *
-   * This function takes an unrolled phase, and returns the time at which
-   * the current cycle started. That is, the most recent time at which the
-   * phase was integer.
-   *
-   * \param tick Unrolled phase.
-   *
-   * \param config Trigger configuration for which the cycle start should be evaluated.
-   *
-   * \return Cycle start time.
-   */
-
-  static double getTickStartTimeSecFromPhase(double tick, trigger_configuration const &config)
-  {
-    return (floor(tick) + config.phase) / config.rep_rate;
-  }
-
-  /**
-   * \brief Gets the ros::Time at which a cycle starts.
-   *
-   * This function takes an unrolled phase, and returns the time at which
-   * the current cycle started. That is, the most recent time at which the
-   * phase was integer.
-   *
-   * \param tick Unrolled phase.
-   *
-   * \param config Trigger configuration for which the cycle start should be evaluated.
-   *
-   * \return Cycle start time.
-   */
-
-  static ros::Time getTickStartTimeFromPhase(double tick, trigger_configuration const &config)
-  {
-    return ros::Time(getTickStartTimeSecFromPhase(tick, config));
-  }
-
-  /**
-   * \brief Gets the ros::Time at which a cycle starts.
-   *
-   * This function takes a time, and returns the time at which
-   * the current cycle started. That is, the most recent time at which the
-   * phase was integer.
-   *
-   * \param tick Time for which to perform the computation.
-   *
-   * \param config Trigger configuration for which the cycle start should be evaluated.
-   *
-   * \return Cycle start time.
-   */
-
-  static ros::Time getTickStartTime(ros::Time time, trigger_configuration const &config)
-  {
-    return ros::Time(getTickStartTimeSec(time.toSec(), config));
-  }
-
-  /**
-   * \brief Gets the ros::Time at which a cycle starts.
-   *
-   * This function takes a time, and returns the time at which
-   * the current cycle started. That is, the most recent time at which the
-   * phase was integer.
-   *
-   * \param tick Time for which to perform the computation.
-   *
-   * \param config Trigger configuration for which the cycle start should be evaluated.
-   *
-   * \return Cycle start time.
-   */
-
-  static double getTickStartTimeSec(double time, trigger_configuration const &config)
-  {
-    return getTickStartTimeSecFromPhase(getTick(time, config), config);
-  }
-
-  /**
-   * \brief Gets the time during which the output will be active during
-   * each cycle.
-   *
-   * This function determines how much time the output is active for during
-   * each cycle.
-   *
-   * \param config Trigger configuration for which the cycle start should be evaluated.
-   *
-   * \return Cycle start time.
-   */
-
-  static ros::Duration getTickDuration(trigger_configuration &config)
-  {
-    return ros::Duration(getTickDurationSec(config));
-  }
-
-  /**
-   * \brief Gets the time during which the output will be active during
-   * each cycle.
-   *
-   * This function determines how much time the output is active for during
-   * each cycle.
-   *
-   * \param config Trigger configuration for which the cycle start should be evaluated.
-   *
-   * \return Cycle start time.
-   */
-
-  static double getTickDurationSec(trigger_configuration &config)
-  {
-    if (!config.running)
-      return 0;
-    else if (config.pulsed)
-      return 1e-3; // @todo the update rate should be in an include file somewhere.
-    else
-      return config.duty_cycle / config.rep_rate;
+    return t * config.rep_rate - config.phase;
   }
 
 private:
-  double getTick();
+  using Header = std_msgs::msg::Header;
+  using SetWaveform = ethercat_trigger_controllers::srv::SetWaveform;
 
-  bool setWaveformSrv(trigger_configuration &req,
-      ethercat_trigger_controllers::SetWaveform::Response &resp);
+  std::mutex config_mutex_;        // new_config_; update() only tries to lock it
+  trigger_configuration new_config_;
+  trigger_configuration config_;   // of update()
+  double prev_tick_ = 0;
+  bool last_out_ = false;
 
-  pr2_mechanism_model::RobotState * robot_;
-  pr2_hardware_interface::DigitalOutCommand *digital_out_command_;
-
-  double prev_tick_;
-
-  ros::ServiceServer set_waveform_handle_;
-  ros::NodeHandle node_handle_;
-
-  boost::scoped_ptr<
-    realtime_tools::RealtimePublisher<
-      std_msgs::Header> > rising_edge_pub_, falling_edge_pub_;
-  bool last_out_;
-
-  // Configuration of controller.
-  trigger_configuration config_;
   std::string actuator_name_;
+  rclcpp::Service<SetWaveform>::SharedPtr set_waveform_service_;
+  std::unique_ptr<realtime_tools::RealtimePublisher<Header>> rising_edge_pub_, falling_edge_pub_;
 };
 
-};
+}  // namespace controller
 
 #endif
-

@@ -1,4 +1,3 @@
-
 /*********************************************************************
  * Software License Agreement (BSD License)
  *
@@ -32,53 +31,46 @@
  *  ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
  *  POSSIBILITY OF SUCH DAMAGE.
  *********************************************************************/
-#ifndef PROJECTOR_CONTROLLER_H
-#define PROJECTOR_CONTROLLER_H
 
-#include <ros/node_handle.h>
-#include <pr2_controller_interface/controller.h>
-#include <pr2_mechanism_model/robot.h>
-#include <realtime_tools/realtime_publisher.h>
-#include <std_msgs/Header.h>
-#include <boost/scoped_ptr.hpp>
+#ifndef ETHERCAT_TRIGGER_CONTROLLERS__PROJECTOR_CONTROLLER_H_
+#define ETHERCAT_TRIGGER_CONTROLLERS__PROJECTOR_CONTROLLER_H_
+
+#include <memory>
+#include <string>
+
+#include <controller_interface/controller_interface.hpp>
+#include <realtime_tools/realtime_publisher.hpp>
+#include <std_msgs/msg/header.hpp>
+
+/** @class ProjectorController
+  * @brief Enables the texture projector and sets its current.
+  *
+  * Parameters: actuator (the <gpio> of the <ros2_control> block) and current (A).
+  */
 
 namespace controller
 {
-class ProjectorController : public pr2_controller_interface::Controller
+class ProjectorController : public controller_interface::ControllerInterface
 {
 public:
-  ProjectorController();
-
-  ~ProjectorController();
-
-  void update();
-  void starting();
-  void stopping();
-
-  bool init(pr2_mechanism_model::RobotState *robot, ros::NodeHandle &n);
+  controller_interface::InterfaceConfiguration command_interface_configuration() const override;
+  controller_interface::InterfaceConfiguration state_interface_configuration() const override;
+  controller_interface::CallbackReturn on_init() override;
+  controller_interface::CallbackReturn on_configure(const rclcpp_lifecycle::State &previous_state) override;
+  controller_interface::CallbackReturn on_activate(const rclcpp_lifecycle::State &previous_state) override;
+  controller_interface::return_type update(const rclcpp::Time &time, const rclcpp::Duration &period) override;
+  controller_interface::CallbackReturn on_deactivate(const rclcpp_lifecycle::State &previous_state) override;
 
 private:
-  pr2_mechanism_model::RobotState * robot_;
-  pr2_hardware_interface::Projector *projector_;
+  using Header = std_msgs::msg::Header;
 
-  uint32_t old_rising_;
-  uint32_t old_falling_;
-
-  boost::scoped_ptr<
-    realtime_tools::RealtimePublisher<
-      std_msgs::Header> > rising_edge_pub_, falling_edge_pub_;
-
-  ros::NodeHandle node_handle_;
-
-  // Configuration of controller.
   std::string actuator_name_;
-
-  double current_setting_;
-
-  double start_time_; /// @todo KILLME FIXME
+  double current_setting_ = 0;
+  double old_rising_ = 0;
+  double old_falling_ = 0;
+  std::unique_ptr<realtime_tools::RealtimePublisher<Header>> rising_edge_pub_, falling_edge_pub_;
 };
 
-};
+}  // namespace controller
 
 #endif
-

@@ -1,4 +1,3 @@
-
 /*********************************************************************
  * Software License Agreement (BSD License)
  *
@@ -33,198 +32,112 @@
  *  POSSIBILITY OF SUCH DAMAGE.
  *********************************************************************/
 
-/** Example .xml configuration file
-<controllers>
-<controller name="cam_controller" type="TriggerControllerNode">
-  <actuator name="fl_caster_l_wheel_motor" />
-  <waveform rep_rate="10" active_low="0" phase="0" duty_cycle=".5" running="1" pulsed="1" />
-</controller>
-<controller name="led_controller" type="TriggerControllerNode">
-  <actuator name="bl_caster_l_wheel_motor" />
-  <waveform rep_rate="10" active_low="0" phase="0" duty_cycle=".5" running="1" pulsed="1" />
-</controller>
-</controllers>
-
-There are three operating modes:
-Constant: (running = 0)
-  active_low sets the constant output value
-Pulsed: (running = 1, pulsed = 1)
-  active_low sets resting output value
-  With rate rep_rate (Hz), the output is inverted for one cycle. The pulse is delayed using
-  phase varying from 0 to 1.
-Rectangular: (running = 1, pulsed = 0)
-  Rectangular wave with duty cycle set by duty_cycle (0 to 1), rate rep_rate (Hz), goes to
-  !active_low at instant determined by phase.
-*/
-
 #include "ethercat_trigger_controllers/trigger_controller.h"
-#include "ros/console.h"
-#include "pluginlib/class_list_macros.hpp"
 
-PLUGINLIB_EXPORT_CLASS( controller::TriggerController, pr2_controller_interface::Controller)
+#include <cmath>
 
-using std::string;
-using namespace controller;
+#include <pluginlib/class_list_macros.hpp>
 
-TriggerController::TriggerController()
+PLUGINLIB_EXPORT_CLASS(controller::TriggerController, controller_interface::ControllerInterface)
+
+namespace controller
 {
-  ROS_DEBUG("creating controller...");
+using controller_interface::CallbackReturn;
+using controller_interface::interface_configuration_type;
+using controller_interface::return_type;
+
+controller_interface::InterfaceConfiguration TriggerController::command_interface_configuration() const
+{
+  return {interface_configuration_type::INDIVIDUAL, {actuator_name_ + "/digital_out"}};
 }
 
-TriggerController::~TriggerController()
+controller_interface::InterfaceConfiguration TriggerController::state_interface_configuration() const
 {
+  return {interface_configuration_type::NONE, {}};
 }
 
-double TriggerController::getTick()
+CallbackReturn TriggerController::on_init()
 {
-  return getTick(robot_->getTime(), config_);
+  auto_declare<std::string>("actuator", "");
+  auto_declare<double>("rep_rate", 1.0);
+  auto_declare<double>("phase", 0.0);
+  auto_declare<double>("duty_cycle", 0.5);
+  auto_declare<bool>("active_low", false);
+  auto_declare<bool>("running", false);
+  auto_declare<bool>("pulsed", true);
+  return CallbackReturn::SUCCESS;
 }
 
-void TriggerController::update()
+CallbackReturn TriggerController::on_configure(const rclcpp_lifecycle::State &)
 {
-  ros::Time curtime = robot_->getTime();
-  double tick = getTick(curtime, config_);
+  auto node = get_node();
+  actuator_name_ = node->get_parameter("actuator").as_string();
+  if (actuator_name_.empty())
+  {
+    RCLCPP_ERROR(node->get_logger(), "TriggerController was not given an actuator.");
+    return CallbackReturn::ERROR;
+  }
+  {
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    new_config_.rep_rate = node->get_parameter("rep_rate").as_double();
+    new_config_.phase = node->get_parameter("phase").as_double();
+    new_config_.duty_cycle = node->get_parameter("duty_cycle").as_double();
+    new_config_.active_low = node->get_parameter("active_low").as_bool();
+    new_config_.running = node->get_parameter("running").as_bool();
+    new_config_.pulsed = node->get_parameter("pulsed").as_bool();
+  }
+  rising_edge_pub_ = std::make_unique<realtime_tools::RealtimePublisher<Header>>(
+      node->create_publisher<Header>("~/rising_edge_timestamps", 10));
+  falling_edge_pub_ = std::make_unique<realtime_tools::RealtimePublisher<Header>>(
+      node->create_publisher<Header>("~/falling_edge_timestamps", 10));
+  set_waveform_service_ = node->create_service<SetWaveform>("~/set_waveform",
+      [this](const SetWaveform::Request::SharedPtr req, SetWaveform::Response::SharedPtr)
+      {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        new_config_ = *req;
+        new_config_.active_low = !!req->active_low;
+        new_config_.pulsed = !!req->pulsed;
+        new_config_.running = !!req->running;
+      });
+  return CallbackReturn::SUCCESS;
+}
+
+CallbackReturn TriggerController::on_activate(const rclcpp_lifecycle::State &)
+{
+  std::lock_guard<std::mutex> lock(config_mutex_);
+  config_ = new_config_;
+  last_out_ = false;
+  prev_tick_ = getTick(get_node()->now().seconds(), config_);
+  return CallbackReturn::SUCCESS;
+}
+
+return_type TriggerController::update(const rclcpp::Time &time, const rclcpp::Duration &)
+{
+  // ROS 1 changed the configuration under the running update(), here it is taken over at once.
+  if (std::unique_lock<std::mutex> lock(config_mutex_, std::try_to_lock); lock.owns_lock())
+    config_ = new_config_;
+
+  const double tick = getTick(time.seconds(), config_);
   bool active = false;
-
   if (config_.running)
   {
     if (config_.pulsed)
-    {
-      active = (floor(prev_tick_) != floor(tick));
-      //if (active)
-      //  ROS_INFO("Triggered (%s)", actuator_name_.c_str()); // KILLME
-    }
+      active = (std::floor(prev_tick_) != std::floor(tick));
     else
-    {
-      active = fmod(tick, 1) < config_.duty_cycle;
-      //if (active != fmod(prev_tick_, 1) < config_.duty_cycle)
-      //  ROS_INFO("Changed to: %i (%s)", active, actuator_name_.c_str()); // KILLME
-    }
+      active = std::fmod(tick, 1) < config_.duty_cycle;
   }
 
-  //if (actuator_command_->digital_out_ && !(active ^ config_.active_low))
-  //    ROS_DEBUG("digital out falling at time %f", robot_->getTime());
-
-  if (digital_out_command_->data_ != last_out_)
+  const bool out = active != static_cast<bool>(config_.active_low);
+  std::ignore = command_interfaces_[0].set_value(out ? 1.0 : 0.0);
+  if (out != last_out_)
   {
-    //ROS_WARN("Contention on digital output %s. Is %i, expected %i.", actuator_name_.c_str(), digital_out_command_->data_, last_out_);
+    Header msg;
+    msg.stamp = time;
+    (out ? rising_edge_pub_ : falling_edge_pub_)->try_publish(msg);
   }
-
-  digital_out_command_->data_ = active ^ config_.active_low;
-
-  if (last_out_ && !digital_out_command_->data_)
-  {
-    if (falling_edge_pub_ && falling_edge_pub_->trylock())
-    {
-      falling_edge_pub_->msg_.stamp = curtime;
-      falling_edge_pub_->unlockAndPublish();
-      //ROS_DEBUG("Published rising edge from %s", actuator_name_.c_str());
-    }
-    else
-    {
-      //ROS_WARN("Unable to publish on falling edge of TriggerController %s.", actuator_name_.c_str());
-    }
-  }
-  else if (!last_out_ && digital_out_command_->data_)
-  {
-    if (rising_edge_pub_ && rising_edge_pub_->trylock())
-    {
-      rising_edge_pub_->msg_.stamp = curtime;
-      rising_edge_pub_->unlockAndPublish();
-      //ROS_DEBUG("Published falling edge from %s", actuator_name_.c_str());
-    }
-    else
-    {
-      //ROS_WARN("Unable to publish on rising edge of TriggerController %s.", actuator_name_.c_str());
-    }
-  }
-  
-  //  ROS_INFO("digital out: %i (%s) %i", actuator_command_->digital_out_, actuator_name_.c_str(), last_out_);
-
-  last_out_ = digital_out_command_->data_;
-
+  last_out_ = out;
   prev_tick_ = tick;
+  return return_type::OK;
 }
 
-bool TriggerController::init(pr2_mechanism_model::RobotState *robot, ros::NodeHandle& n)
-{
-  node_handle_ = n;
-
-  ROS_DEBUG("LOADING TRIGGER CONTROLLER NODE");
-  //string prefix = config->Attribute("name");
-  //ROS_DEBUG_STREAM("the prefix is "<<prefix);
-
-  assert(robot);
-  robot_=robot;
-
-  ROS_DEBUG("TriggerController::init starting");
-
-  // Get the actuator name.
-
-  if (!n.getParam("actuator", actuator_name_)){
-    ROS_ERROR("TriggerController was not given an actuator.");
-    return false;
-  }
-
-  pr2_hardware_interface::DigitalOut *digital_out = robot_->model_->hw_->getDigitalOut(actuator_name_);
-  if (!digital_out)
-  {
-    ROS_ERROR("TriggerController could not find digital out named \"%s\".",
-        actuator_name_.c_str());
-    return false;
-  }
-
-  digital_out_command_ = &digital_out->command_;
-  digital_out_command_->data_ = false;
-  last_out_ = false;
-
-  // Get the startup configuration (pulsed or constant)
-
-#define bparam(name, var, val) \
-  {\
-    bool tmp;\
-    n.param(name, tmp, val);\
-    var = tmp;\
-  }
-  n.param("rep_rate", config_.rep_rate, 1.);
-  n.param("phase", config_.phase, 0.);
-  n.param("duty_cycle", config_.duty_cycle, .5);
-  bparam("active_low", config_.active_low, false);
-  bparam("running", config_.running, false);
-  bparam("pulsed", config_.pulsed, true);
-#undef bparam
-
-  prev_tick_ = getTick();
-
-  set_waveform_handle_ = node_handle_.advertiseService("set_waveform", &TriggerController::setWaveformSrv, this);
-
-  rising_edge_pub_.reset(new realtime_tools::RealtimePublisher<std_msgs::Header>(n, "rising_edge_timestamps", 10));
-  falling_edge_pub_.reset(new realtime_tools::RealtimePublisher<std_msgs::Header>(n, "falling_edge_timestamps", 10));
-
-  ROS_DEBUG("TriggerController::init completed successfully"
-      " rr=%f ph=%f al=%i r=%i p=%i dc=%f.",
-      config_.rep_rate, config_.phase, config_.active_low, config_.running, config_.pulsed, config_.duty_cycle);
-
-  return true;
-}
-
-bool TriggerController::setWaveformSrv(
-    trigger_configuration &req,
-    ethercat_trigger_controllers::SetWaveform::Response &resp)
-{
-  // FIXME This should be safe despite the asynchronous barrier. Should I
-  // be doing anything special to ensure that things get written in order?
-  config_.running = false; // Turn off pulsing before we start.
-  config_.rep_rate = req.rep_rate;
-  config_.phase = req.phase;
-  config_.duty_cycle = req.duty_cycle;
-  config_.active_low = !!req.active_low;
-  config_.pulsed = !!req.pulsed;
-  config_.running = !!req.running;
-
-  ROS_DEBUG("TriggerController::setWaveformSrv completed successfully"
-      " rr=%f ph=%f al=%i r=%i p=%i dc=%f.", config_.rep_rate, config_.phase,
-      config_.active_low, config_.running, config_.pulsed, config_.duty_cycle);
-
-  return true;
-}
+}  // namespace controller

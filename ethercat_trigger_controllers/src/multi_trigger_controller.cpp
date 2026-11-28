@@ -1,4 +1,3 @@
-
 /*********************************************************************
  * Software License Agreement (BSD License)
  *
@@ -33,230 +32,219 @@
  *  POSSIBILITY OF SUCH DAMAGE.
  *********************************************************************/
 
-#include <boost/format.hpp>
-#include <boost/shared_ptr.hpp>
-#include <boost/thread/mutex.hpp>
-
 #include "ethercat_trigger_controllers/multi_trigger_controller.h"
-#include "ros/console.h"
-#include "pluginlib/class_list_macros.hpp"
 
-PLUGINLIB_EXPORT_CLASS( controller::MultiTriggerController, pr2_controller_interface::Controller)
+#include <cmath>
+#include <limits>
 
-using std::string;
-using namespace controller;
+#include <pluginlib/class_list_macros.hpp>
 
-MultiTriggerController::MultiTriggerController()
+PLUGINLIB_EXPORT_CLASS(controller::MultiTriggerController, controller_interface::ControllerInterface)
+
+namespace controller
 {
-  ROS_DEBUG("creating controller...");
+using controller_interface::CallbackReturn;
+using controller_interface::interface_configuration_type;
+using controller_interface::return_type;
+
+std::string checkWaveform(const ethercat_trigger_controllers::msg::MultiWaveform &waveform)
+{
+  // ROS 1 checked the number of the current period instead of the period.
+  if (!std::isfinite(waveform.period) || waveform.period <= 0)
+    return "MultiTrigger period must be >0.";
+  if (!std::isfinite(waveform.zero_offset))
+    return "MultiTrigger zero_offset must be finite.";
+  if (waveform.transitions.empty())  // ROS 1 read past the end of the list
+    return "MultiTrigger needs at least one transition.";
+  double prev_time = -1;  // There is a check for negative values below.
+  for (const auto &trans : waveform.transitions)
+  {
+    if (!(trans.time >= 0 && trans.time < waveform.period))
+      return "MultiTrigger transition time (" + std::to_string(trans.time) + ") must be >= 0 and < period (" +
+             std::to_string(waveform.period) + ").";
+    if (prev_time >= trans.time)
+      return "MultiTrigger transition times must be in increasing order. " + std::to_string(prev_time) +
+             " >= " + std::to_string(trans.time);
+    if (trans.value > std::numeric_limits<uint8_t>::max())  // the output has 8 bits, ROS 1 cut the rest off
+      return "MultiTrigger values must be <= 255, got " + std::to_string(trans.value) + ".";
+    prev_time = trans.time;
+  }
+  return "";
 }
 
-MultiTriggerController::~MultiTriggerController()
+WaveformPosition nextTransition(const ethercat_trigger_controllers::msg::MultiWaveform &waveform, double now)
 {
-}
-
-void MultiTriggerController::update()
-{
-  int maxloops = 10; // @todo Workaround to avoid breaking realtime in response to #3274. Need to revamp things to fix this better.
-  
-  if (!config_.transitions.empty() && config_mutex_.try_lock())
-  { // If we missed the lock, then hold current value for now.
-    ros::Time cur_time = robot_->getTime();
-
-    while (cur_time.toSec() >= transition_time_) // Usually only happens at most once per update.
+  // ROS 1 rounded to the nearest period. Past the last transition it went on to the next period,
+  // but with the time of the old one: that transition came at once, as an extra edge.
+  WaveformPosition next;
+  next.period = std::floor((now - waveform.zero_offset) / waveform.period);
+  const auto time = [&]() { return waveform.transitions[next.index].time + waveform.period * next.period + waveform.zero_offset; };
+  while (time() < now)
+  {
+    if (++next.index == waveform.transitions.size())
     {
-      if (!maxloops--)
+      next.index = 0;
+      next.period++;
+    }
+  }
+  next.time = time();
+  return next;
+}
+
+controller_interface::InterfaceConfiguration MultiTriggerController::command_interface_configuration() const
+{
+  return {interface_configuration_type::INDIVIDUAL, {digital_output_name_ + "/digital_out"}};
+}
+
+controller_interface::InterfaceConfiguration MultiTriggerController::state_interface_configuration() const
+{
+  return {interface_configuration_type::NONE, {}};
+}
+
+CallbackReturn MultiTriggerController::on_init()
+{
+  auto_declare<std::string>("digital_output", "");
+  auto_declare<double>("period", 1.0);
+  auto_declare<double>("zero_offset", 0.0);
+  auto_declare<std::vector<double>>("times", std::vector<double>());
+  auto_declare<std::vector<int64_t>>("values", std::vector<int64_t>());
+  auto_declare<std::vector<std::string>>("topics", std::vector<std::string>());
+  return CallbackReturn::SUCCESS;
+}
+
+CallbackReturn MultiTriggerController::on_configure(const rclcpp_lifecycle::State &)
+{
+  auto node = get_node();
+  digital_output_name_ = node->get_parameter("digital_output").as_string();
+  if (digital_output_name_.empty())
+  {
+    RCLCPP_ERROR(node->get_logger(), "MultiTriggerController was not given a digital_output parameter.");
+    return CallbackReturn::ERROR;
+  }
+  waveform_pub_ = node->create_publisher<MultiWaveform>("~/waveform", rclcpp::QoS(1).transient_local());
+
+  const auto times = node->get_parameter("times").as_double_array();
+  const auto values = node->get_parameter("values").as_integer_array();
+  const auto topics = node->get_parameter("topics").as_string_array();
+  if (times.size() != values.size() || times.size() != topics.size())
+  {
+    RCLCPP_ERROR(node->get_logger(), "'topics', 'times' and 'values' must have the same length.");
+    return CallbackReturn::ERROR;
+  }
+  if (!times.empty())
+  {
+    SetMultiWaveform::Request req;
+    req.waveform.period = node->get_parameter("period").as_double();
+    req.waveform.zero_offset = node->get_parameter("zero_offset").as_double();
+    for (size_t i = 0; i < times.size(); i++)
+    {
+      if (values[i] < 0 || values[i] > std::numeric_limits<uint8_t>::max())
       {
-        //ROS_ERROR("MultiTriggerController exceeded iteration limit. Please report this to Blaise."); // @todo remove this
-        break;
+        RCLCPP_ERROR(node->get_logger(), "'values' must be within 0 and 255.");
+        return CallbackReturn::ERROR;
       }
-
-      //ROS_INFO("hit %f %f %i", cur_time.toSec(), transition_time_, config_.transitions[transition_index_].value);
-      // Do the transition
-      digital_out_command_->data_ = config_.transitions[transition_index_].value;
-      if (pubs_[transition_index_] && pubs_[transition_index_]->trylock())
-      {
-        pubs_[transition_index_]->msg_.stamp = cur_time;
-        pubs_[transition_index_]->unlockAndPublish();
-      }
-      
-      // Prepare for next transition
-      if (++transition_index_ == config_.transitions.size())
-      {
-        transition_index_ = 0;
-        transition_period_++;
-      }
-      transition_time_ = config_.transitions[transition_index_].time + config_.period * transition_period_ + config_.zero_offset;
+      ethercat_trigger_controllers::msg::MultiWaveformTransition t;
+      t.time = times[i];
+      t.value = static_cast<uint32_t>(values[i]);
+      t.topic = topics[i];
+      req.waveform.transitions.push_back(t);
     }
-    config_mutex_.unlock();
+    SetMultiWaveform::Response resp;
+    setMultiWaveform(req, resp);
+    if (!resp.success)
+      return CallbackReturn::ERROR;
   }
+  set_waveform_service_ = node->create_service<SetMultiWaveform>("~/set_waveform",
+      [this](const SetMultiWaveform::Request::SharedPtr req, SetMultiWaveform::Response::SharedPtr resp)
+      { setMultiWaveform(*req, *resp); });
+  return CallbackReturn::SUCCESS;
 }
 
-template <class T>
-static bool parseParamList(ros::NodeHandle nh, std::string param, std::vector<T> &rslt)
+CallbackReturn MultiTriggerController::on_activate(const rclcpp_lifecycle::State &)
 {
-  std::string param_value;
-  nh.getParam(param, param_value);
-  std::stringstream parser(param_value);
-  T value;
-  while (parser >> value)
-    rslt.push_back(value);
-    
-  bool eof = parser.eof();
-
-  if (!eof)
-    ROS_ERROR("Error parsing '%s/%s' argument to MultiTriggerController.", nh.getNamespace().c_str(), param.c_str());
-
-  return eof; // Returns true on success
+  // Keep the waveform (also over the restart before a motor release, D26), from now on.
+  std::lock_guard<std::mutex> lock(config_mutex_);
+  if (!config_.transitions.empty())
+    next_ = nextTransition(config_, get_node()->now().seconds());
+  return CallbackReturn::SUCCESS;
 }
 
-bool MultiTriggerController::init(pr2_mechanism_model::RobotState *robot, ros::NodeHandle& n)
+return_type MultiTriggerController::update(const rclcpp::Time &time, const rclcpp::Duration &)
 {
-  node_handle_ = n;
+  std::unique_lock<std::mutex> lock(config_mutex_, std::try_to_lock);
+  if (!lock.owns_lock() || config_.transitions.empty())
+    return return_type::OK;  // If we missed the lock, then hold current value for now.
 
-  ROS_DEBUG("LOADING TRIGGER CONTROLLER NODE");
-  //string prefix = config->Attribute("name");
-  //ROS_DEBUG_STREAM("the prefix is "<<prefix);
-
-  assert(robot);
-  robot_=robot;
-
-  ROS_DEBUG("MultiTriggerController::init starting");
-
-  // Get the digital out name.
-
-  if (!n.getParam("digital_output", digital_output_name_)){
-    ROS_ERROR("MultiTriggerController was not given a digital_output parameter.");
-    return false;
-  }
-
-  pr2_hardware_interface::DigitalOut *digital_out = robot_->model_->hw_->getDigitalOut(digital_output_name_);
-  if (!digital_out)
+  const double now = time.seconds();
+  // Usually only happens at most once per update. At most 10 times, as in ROS 1, for the realtime loop.
+  for (int i = 0; i < 10 && now >= next_.time; i++)
   {
-    ROS_ERROR("MultiTriggerController could not find digital output named \"%s\".",
-        digital_output_name_.c_str());
-    return false;
-  }
-
-  digital_out_command_ = &digital_out->command_;
-
-  n.param("period", config_.period, 1.);
-  n.param("zero_offset", config_.zero_offset, 0.);
-
-  std::vector<string> topics;
-  std::vector<double> times;
-  std::vector<uint32_t> values;
-  
-  waveform_ = node_handle_.advertise<ethercat_trigger_controllers::MultiWaveform>("waveform", 1, true);
-  
-  if (parseParamList(n, "times", times) && parseParamList(n, "topics", topics) && parseParamList(n, "values", values))
-  {
-    if (times.size() != topics.size() || times.size() != values.size())
-      ROS_ERROR("'topics', 'times' and 'values' parameters must have same length in %s. Ignoring initial settings.", 
-          n.getNamespace().c_str());
-    else
+    std::ignore = command_interfaces_[0].set_value(static_cast<double>(config_.transitions[next_.index].value));
+    if (pubs_[next_.index])
     {
-      for (unsigned int i = 0; i < times.size(); i++)
-      {
-        ethercat_trigger_controllers::MultiWaveformTransition t;
-        t.time = times[i];
-        t.value = values[i];
-        t.topic = topics[i];
-        config_.transitions.push_back(t);
-      }
-
-      ethercat_trigger_controllers::SetMultiWaveform::Request req;
-      req.waveform = config_;
-      ethercat_trigger_controllers::SetMultiWaveform::Response dummy;
-      setMultiWaveformSrv(req, dummy);
+      Header msg;
+      msg.stamp = time;
+      pubs_[next_.index]->try_publish(msg);
     }
+    // Prepare for next transition
+    if (++next_.index == config_.transitions.size())
+    {
+      next_.index = 0;
+      next_.period++;
+    }
+    next_.time = config_.transitions[next_.index].time + config_.period * next_.period + config_.zero_offset;
   }
-
-  set_waveform_handle_ = node_handle_.advertiseService("set_waveform", &MultiTriggerController::setMultiWaveformSrv, this);
-
-  ROS_DEBUG("MultiTriggerController::init completed successfully.");
-
-  return true;
+  return return_type::OK;
 }
 
-bool MultiTriggerController::setMultiWaveformSrv(
-    ethercat_trigger_controllers::SetMultiWaveform::Request &req,
-    ethercat_trigger_controllers::SetMultiWaveform::Response &resp)
+void MultiTriggerController::setMultiWaveform(const SetMultiWaveform::Request &req, SetMultiWaveform::Response &resp)
 {
-  std::vector<boost::shared_ptr<realtime_tools::RealtimePublisher<std_msgs::Header> > > new_pubs;
-  new_pubs.reserve(config_.transitions.size());
-  ethercat_trigger_controllers::MultiWaveform &new_config = req.waveform;
-
-  double prev_time = -1; // There is a check for negative values below.
-  double now = ros::Time::now().toSec();
-  double new_transition_period = round((now - new_config.zero_offset) / new_config.period);
-  double current_period_start = new_config.zero_offset + new_transition_period * new_config.period;
-  double now_offset = now - current_period_start;
-  unsigned int new_transition_index = 0;
-  resp.success = true;
-
-  if (new_transition_period <= 0)
+  resp.status_message = checkWaveform(req.waveform);
+  resp.success = resp.status_message.empty();
+  if (!resp.success)
   {
-    resp.status_message = "MultiTrigger period must be >0.";
-    resp.success = false;
+    RCLCPP_ERROR(get_node()->get_logger(), "%s", resp.status_message.c_str());
+    return;
   }
-
-  for (std::vector<ethercat_trigger_controllers::MultiWaveformTransition>::iterator trans = new_config.transitions.begin();
-      trans != new_config.transitions.end() && resp.success; trans++)
+  // ROS 1 resolved the topics in the controller's namespace. Unchanged topics keep their
+  // publishers: the camera synchronizer sends the waveforms again every few seconds, and the
+  // subscribers would lose timestamps until they found the new publisher.
+  MultiWaveform config = req.waveform;
+  std::vector<Publisher> pubs(config.transitions.size());
   {
-    if (trans->time < now_offset)
-      new_transition_index++;
-
-    if (trans->time < 0 || trans->time >= new_config.period)
+    std::vector<size_t> missing;
+    std::vector<Publisher> created(pubs.size());
+    const auto topicName = [](const std::string &t) { return t[0] == '/' || t[0] == '~' ? t : "~/" + t; };
+    const auto published = [](const std::string &t) { return !t.empty() && t != "-"; };
+    std::vector<size_t> from(pubs.size(), pubs.size() + config_.transitions.size());
+    std::vector<bool> used(config_.transitions.size(), false);
+    // config_ and pubs_ only change here and on_configure, never at the same time: reading them
+    // needs no lock.
+    for (size_t i = 0; i < pubs.size(); i++)
     {
-      resp.status_message = (boost::format("MultiTriggerController::setMultiWaveformSrv transition time (%f) must be >= 0 and < period (%f).")%
-        trans->time%new_config.period).str();
-      resp.success = false;
+      if (!published(config.transitions[i].topic))
+        continue;
+      bool found = false;
+      for (size_t k = 0; k < used.size() && !found; k++)
+        if (!used[k] && pubs_[k] && config_.transitions[k].topic == config.transitions[i].topic)
+        {
+          used[k] = found = true;
+          from[i] = k;
+        }
+      if (!found)
+        created[i] = std::make_unique<realtime_tools::RealtimePublisher<Header>>(
+            get_node()->create_publisher<Header>(topicName(config.transitions[i].topic), 10));
     }
-    
-    if (prev_time >= trans->time)
-    {
-      resp.status_message = (boost::format("MultiTriggerController::setMultiWaveformSrv transition times must be in increasing order. %f >= %f")% 
-          prev_time%trans->time).str();
-      resp.success = false;
-    }
+    const WaveformPosition next = nextTransition(config, get_node()->now().seconds());
+    waveform_pub_->publish(config);
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    for (size_t i = 0; i < pubs.size(); i++)
+      pubs[i] = from[i] < pubs_.size() ? std::move(pubs_[from[i]]) : std::move(created[i]);
+    std::swap(config_, config);
+    std::swap(pubs_, pubs);
+    next_ = next;
   }
-
-  if (new_transition_index == new_config.transitions.size())
-  {
-    new_transition_index = 0;
-    new_transition_period++;
-  }
-
-  double new_transition_time = current_period_start + new_config.transitions[new_transition_index].time;
-  
-//  ROS_DEBUG("MultiTriggerController::setMultiWaveformSrv completed successfully"
-//      " rr=%f ph=%f al=%i r=%i p=%i dc=%f.", config_.rep_rate, config_.phase,
-//      config_.active_low, config_.running, config_.pulsed, config_.duty_cycle);
-
-  if (resp.success)
-  { 
-    for (std::vector<ethercat_trigger_controllers::MultiWaveformTransition>::iterator trans = new_config.transitions.begin();
-        trans != new_config.transitions.end() && resp.success; trans++)
-    {
-      boost::shared_ptr<realtime_tools::RealtimePublisher<std_msgs::Header> > new_pub;
-        
-      if (trans->topic.compare("-"))
-        new_pub.reset(new realtime_tools::RealtimePublisher<std_msgs::Header>(node_handle_, trans->topic, 10));
-
-      new_pubs.push_back(new_pub);
-    }
-
-    boost::mutex::scoped_lock lock(config_mutex_);
-    config_ = new_config;
-    pubs_ = new_pubs;
-    transition_period_ = new_transition_period;
-    transition_index_ = new_transition_index;
-    transition_time_ = new_transition_time;
-    waveform_.publish(req.waveform);
-  }
-  else
-    ROS_ERROR("%s", resp.status_message.c_str());
-  
-  return true;
+  // The old publishers are destroyed here, after the lock: that joins their threads.
 }
+
+}  // namespace controller

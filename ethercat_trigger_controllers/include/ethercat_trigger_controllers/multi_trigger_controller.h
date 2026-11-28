@@ -1,4 +1,3 @@
-
 /*********************************************************************
  * Software License Agreement (BSD License)
  *
@@ -32,68 +31,75 @@
  *  ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
  *  POSSIBILITY OF SUCH DAMAGE.
  *********************************************************************/
-#ifndef TRIGGER_CONTROLLER_H
-#define TRIGGER_CONTROLLER_H
 
+#ifndef ETHERCAT_TRIGGER_CONTROLLERS__MULTI_TRIGGER_CONTROLLER_H_
+#define ETHERCAT_TRIGGER_CONTROLLERS__MULTI_TRIGGER_CONTROLLER_H_
+
+#include <memory>
+#include <mutex>
+#include <string>
 #include <vector>
 
-#include <ros/node_handle.h>
-#include <pr2_controller_interface/controller.h>
-#include <pr2_mechanism_model/robot.h>
-#include <ethercat_trigger_controllers/SetMultiWaveform.h>
-#include <ethercat_trigger_controllers/MultiWaveform.h>
-#include <realtime_tools/realtime_publisher.h>
-#include <std_msgs/Header.h>
-#include <boost/shared_ptr.hpp>
-#include <boost/thread/mutex.hpp>
+#include <controller_interface/controller_interface.hpp>
+#include <realtime_tools/realtime_publisher.hpp>
+#include <std_msgs/msg/header.hpp>
 
-/** @class MultiMultiTriggerController
+#include "ethercat_trigger_controllers/msg/multi_waveform.hpp"
+#include "ethercat_trigger_controllers/srv/set_multi_waveform.hpp"
+
+/** @class MultiTriggerController
   * @brief Allows complex periodic triggering waveforms through a digital output
   * pin of the motor controller boards.
   *
+  * Parameters: digital_output (the <gpio> of the <ros2_control> block), period, zero_offset and the
+  * initial transitions as the arrays times, values and topics (strings with spaces in ROS 1; "-":
+  * the transition is not published). Transitions are in ROS time, as in ROS 1.
   */
 
 namespace controller
 {
-class MultiTriggerController : public pr2_controller_interface::Controller
+//! The next transition of a waveform: transitions[index], at time.
+struct WaveformPosition
 {
-typedef ethercat_trigger_controllers::MultiWaveform config_t;
+  double time = 0;
+  double period = 0;  // number of the period since zero_offset
+  size_t index = 0;
+};
+
+//! Empty if the waveform is valid, else what is wrong with it.
+std::string checkWaveform(const ethercat_trigger_controllers::msg::MultiWaveform &waveform);
+
+//! The first transition of a valid waveform at or after now.
+WaveformPosition nextTransition(const ethercat_trigger_controllers::msg::MultiWaveform &waveform, double now);
+
+class MultiTriggerController : public controller_interface::ControllerInterface
+{
 public:
-  MultiTriggerController();
-
-  ~MultiTriggerController();
-
-  void update();
-
-  bool init(pr2_mechanism_model::RobotState *robot, ros::NodeHandle &n);
+  controller_interface::InterfaceConfiguration command_interface_configuration() const override;
+  controller_interface::InterfaceConfiguration state_interface_configuration() const override;
+  controller_interface::CallbackReturn on_init() override;
+  controller_interface::CallbackReturn on_configure(const rclcpp_lifecycle::State &previous_state) override;
+  controller_interface::CallbackReturn on_activate(const rclcpp_lifecycle::State &previous_state) override;
+  controller_interface::return_type update(const rclcpp::Time &time, const rclcpp::Duration &period) override;
 
 private:
-  boost::mutex config_mutex_; // Held while config_ is changing.
+  using Header = std_msgs::msg::Header;
+  using MultiWaveform = ethercat_trigger_controllers::msg::MultiWaveform;
+  using SetMultiWaveform = ethercat_trigger_controllers::srv::SetMultiWaveform;
+  using Publisher = std::unique_ptr<realtime_tools::RealtimePublisher<Header>>;
 
-  bool setMultiWaveformSrv(
-      ethercat_trigger_controllers::SetMultiWaveform::Request &req,
-      ethercat_trigger_controllers::SetMultiWaveform::Response &resp);
+  void setMultiWaveform(const SetMultiWaveform::Request &req, SetMultiWaveform::Response &resp);
 
-  pr2_mechanism_model::RobotState *robot_;
-  pr2_hardware_interface::DigitalOutCommand *digital_out_command_;
+  std::mutex config_mutex_;  // config_, pubs_ and next_; update() only tries to lock it
+  MultiWaveform config_;
+  std::vector<Publisher> pubs_;  // per transition, empty for topic "-"
+  WaveformPosition next_;
 
-  // Information about the next transition
-  double transition_time_;
-  double transition_period_;
-  unsigned int transition_index_;
-
-  ros::ServiceServer set_waveform_handle_;
-  ros::NodeHandle node_handle_;
-  ros::Publisher waveform_;
-
-  std::vector<boost::shared_ptr<realtime_tools::RealtimePublisher<std_msgs::Header> > > pubs_;
-
-  // Configuration of controller.
-  config_t config_;
   std::string digital_output_name_;
+  rclcpp::Service<SetMultiWaveform>::SharedPtr set_waveform_service_;
+  rclcpp::Publisher<MultiWaveform>::SharedPtr waveform_pub_;
 };
 
-};
+}  // namespace controller
 
 #endif
-

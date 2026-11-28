@@ -1,4 +1,3 @@
-
 /*********************************************************************
  * Software License Agreement (BSD License)
  *
@@ -32,107 +31,100 @@
  *  ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
  *  POSSIBILITY OF SUCH DAMAGE.
  *********************************************************************/
+
 #include "ethercat_trigger_controllers/projector_controller.h"
-#include "ros/console.h"
-#include "pluginlib/class_list_macros.hpp"
 
-PLUGINLIB_EXPORT_CLASS( controller::ProjectorController, pr2_controller_interface::Controller)
+#include <pluginlib/class_list_macros.hpp>
 
-using std::string;
-using namespace controller;
+PLUGINLIB_EXPORT_CLASS(controller::ProjectorController, controller_interface::ControllerInterface)
 
-ProjectorController::ProjectorController()
+namespace controller
 {
-  ROS_DEBUG("creating controller...");
+using controller_interface::CallbackReturn;
+using controller_interface::interface_configuration_type;
+using controller_interface::return_type;
+
+namespace
+{
+enum Command { ENABLE, CURRENT, PULSE_REPLICATOR };
+enum State { RISING, FALLING };
+}  // namespace
+
+controller_interface::InterfaceConfiguration ProjectorController::command_interface_configuration() const
+{
+  return {interface_configuration_type::INDIVIDUAL,
+          {actuator_name_ + "/enable", actuator_name_ + "/current", actuator_name_ + "/pulse_replicator"}};
 }
 
-ProjectorController::~ProjectorController()
+controller_interface::InterfaceConfiguration ProjectorController::state_interface_configuration() const
 {
+  return {interface_configuration_type::INDIVIDUAL,
+          {actuator_name_ + "/rising_timestamp_us", actuator_name_ + "/falling_timestamp_us"}};
 }
 
-void ProjectorController::update()
+CallbackReturn ProjectorController::on_init()
 {
-  /// @todo These calculations stink but they will do for now...
-  uint32_t rising = projector_->state_.rising_timestamp_us_;
-  uint32_t falling = projector_->state_.falling_timestamp_us_;
-  double curtime = robot_->getTime().toSec();
-  double delta = curtime - start_time_;
-  delta -= fmod(delta, 0.001);
-  
-  projector_->command_.current_ = current_setting_;
+  auto_declare<std::string>("actuator", "");
+  auto_declare<double>("current", 27.0);
+  return CallbackReturn::SUCCESS;
+}
 
+CallbackReturn ProjectorController::on_configure(const rclcpp_lifecycle::State &)
+{
+  auto node = get_node();
+  actuator_name_ = node->get_parameter("actuator").as_string();
+  if (actuator_name_.empty())
+  {
+    RCLCPP_ERROR(node->get_logger(), "ProjectorController was not given an actuator.");
+    return CallbackReturn::ERROR;
+  }
+  current_setting_ = node->get_parameter("current").as_double();
+  rising_edge_pub_ = std::make_unique<realtime_tools::RealtimePublisher<Header>>(
+      node->create_publisher<Header>("~/rising_edge_timestamps", 10));
+  falling_edge_pub_ = std::make_unique<realtime_tools::RealtimePublisher<Header>>(
+      node->create_publisher<Header>("~/falling_edge_timestamps", 10));
+  return CallbackReturn::SUCCESS;
+}
+
+CallbackReturn ProjectorController::on_activate(const rclcpp_lifecycle::State &)
+{
+  old_rising_ = state_interfaces_[RISING].get_optional().value_or(0.0);
+  old_falling_ = state_interfaces_[FALLING].get_optional().value_or(0.0);
+  std::ignore = command_interfaces_[CURRENT].set_value(0.0);  // until the first update(), as in ROS 1
+  std::ignore = command_interfaces_[PULSE_REPLICATOR].set_value(0.0);
+  std::ignore = command_interfaces_[ENABLE].set_value(1.0);
+  return CallbackReturn::SUCCESS;
+}
+
+CallbackReturn ProjectorController::on_deactivate(const rclcpp_lifecycle::State &)
+{
+  // The hardware component also does this itself when the interfaces are released.
+  std::ignore = command_interfaces_[ENABLE].set_value(0.0);
+  std::ignore = command_interfaces_[PULSE_REPLICATOR].set_value(1.0);
+  std::ignore = command_interfaces_[CURRENT].set_value(0.0);
+  return CallbackReturn::SUCCESS;
+}
+
+return_type ProjectorController::update(const rclcpp::Time &time, const rclcpp::Duration &)
+{
+  std::ignore = command_interfaces_[CURRENT].set_value(current_setting_);
+
+  // As ROS 1: the time of this cycle, rounded down to 1 ms, not that of the edge
+  Header msg;
+  msg.stamp = rclcpp::Time(time.nanoseconds() - time.nanoseconds() % 1000000, time.get_clock_type());
+  const double falling = state_interfaces_[FALLING].get_optional().value_or(old_falling_);
+  const double rising = state_interfaces_[RISING].get_optional().value_or(old_rising_);
   if (falling != old_falling_)
   {
     old_falling_ = falling;
-    if (falling_edge_pub_ && falling_edge_pub_->trylock())
-    {
-      //falling_edge_pub_->msg_.stamp = ros::Time(curtime - (stamp - falling) * 1e-6);
-      //falling_edge_pub_->msg_.stamp = ros::Time((stamp - falling) * 1e-6);
-      falling_edge_pub_->msg_.stamp = ros::Time(delta);
-      falling_edge_pub_->unlockAndPublish();
-    }
+    falling_edge_pub_->try_publish(msg);
   }
   if (rising != old_rising_)
   {
     old_rising_ = rising;
-    if (rising_edge_pub_ && rising_edge_pub_->trylock())
-    {
-      //rising_edge_pub_->msg_.stamp = ros::Time(curtime - (stamp - rising) * 1e-6);
-      //rising_edge_pub_->msg_.stamp = ros::Time((stamp - rising) * 1e-6);
-      rising_edge_pub_->msg_.stamp = ros::Time(delta);
-      rising_edge_pub_->unlockAndPublish();
-    }
+    rising_edge_pub_->try_publish(msg);
   }
+  return return_type::OK;
 }
 
-void ProjectorController::starting()
-{
-  projector_->command_.enable_ = true;
-  projector_->command_.pulse_replicator_ = false;
-  //projector_->command_.M_ = 0xf;
-  old_rising_ = projector_->state_.rising_timestamp_us_;
-  old_falling_ = projector_->state_.falling_timestamp_us_;
-  start_time_ = 0;//robot_->getTime().toSec();
-}
-
-void ProjectorController::stopping()
-{
-  projector_->command_.enable_ = false;
-  projector_->command_.pulse_replicator_ = true;
-  //projector_->command_.M_ = 0x0;
-  projector_->command_.current_ = 0;
-}
-
-bool ProjectorController::init(pr2_mechanism_model::RobotState *robot, ros::NodeHandle& n)
-{
-  node_handle_ = n;
-
-  assert(robot);
-  robot_=robot;
-
-  ROS_DEBUG("ProjectorController::init starting");
-
-  // Get the actuator name.
-
-  if (!n.getParam("actuator", actuator_name_)){
-    ROS_ERROR("ProjectorController was not given an actuator.");
-    return false;
-  }
-
-  rising_edge_pub_.reset(new realtime_tools::RealtimePublisher<std_msgs::Header>(n, "rising_edge_timestamps", 10));
-  falling_edge_pub_.reset(new realtime_tools::RealtimePublisher<std_msgs::Header>(n, "falling_edge_timestamps", 10));
-
-  projector_ = robot_->model_->hw_->getProjector(actuator_name_);
-  ROS_DEBUG("Got projector: %p\n", projector_);
-  if (!projector_)
-  {
-    ROS_ERROR("ProjectorController could not find digital out named \"%s\".",
-        actuator_name_.c_str());
-    return false;
-  } 
-
-  n.param("current", current_setting_, 27.0);
-  ROS_DEBUG("Projector current = %f", current_setting_);
-    
-  return true;
-}
+}  // namespace controller

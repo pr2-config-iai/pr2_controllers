@@ -1,48 +1,60 @@
-# http://ros.org/doc/groovy/api/catkin/html/user_guide/supposed.html
-cmake_minimum_required(VERSION 2.8.3)
+cmake_minimum_required(VERSION 3.8)
 project(ethercat_trigger_controllers)
 
-# Load catkin and all dependencies required for this package
-find_package(catkin REQUIRED COMPONENTS pr2_controller_interface realtime_tools roscpp diagnostic_msgs pluginlib message_generation std_msgs)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  add_compile_options(-Wall -Wextra)
+endif()
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)  # ROS 1 built with -O3
+endif()
 
-add_message_files(
-   DIRECTORY msg
-   FILES MultiWaveform.msg MultiWaveformTransition.msg
-)
-add_service_files(
-   DIRECTORY srv
-   FILES SetMultiWaveform.srv SetWaveform.srv
-)
-set(_srcs
-    src/trigger_controller.cpp
-    src/multi_trigger_controller.cpp
-    src/projector_controller.cpp
-)
+find_package(ament_cmake REQUIRED)
+find_package(rosidl_default_generators REQUIRED)
+set(THIS_PACKAGE_DEPENDS
+  controller_interface hardware_interface pluginlib rclcpp rclcpp_lifecycle realtime_tools std_msgs)
+foreach(dep IN ITEMS ${THIS_PACKAGE_DEPENDS})
+  find_package(${dep} REQUIRED)
+endforeach()
 
-include_directories(include ${catkin_INCLUDE_DIRS})
+rosidl_generate_interfaces(${PROJECT_NAME}
+  msg/MultiWaveform.msg
+  msg/MultiWaveformTransition.msg
+  srv/SetMultiWaveform.srv
+  srv/SetWaveform.srv)
+rosidl_get_typesupport_target(typesupport_target ${PROJECT_NAME} rosidl_typesupport_cpp)
 
-generate_messages(DEPENDENCIES std_msgs)
+# The interfaces have the package's name as their target, so the library needs another one.
+add_library(${PROJECT_NAME}_plugins SHARED
+  src/multi_trigger_controller.cpp
+  src/projector_controller.cpp
+  src/trigger_controller.cpp)
+set_target_properties(${PROJECT_NAME}_plugins PROPERTIES OUTPUT_NAME ${PROJECT_NAME})
+target_compile_features(${PROJECT_NAME}_plugins PUBLIC cxx_std_17)
+target_include_directories(${PROJECT_NAME}_plugins PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include/${PROJECT_NAME}>)
+target_link_libraries(${PROJECT_NAME}_plugins PUBLIC
+  controller_interface::controller_interface
+  hardware_interface::hardware_interface
+  pluginlib::pluginlib
+  rclcpp::rclcpp
+  rclcpp_lifecycle::rclcpp_lifecycle
+  realtime_tools::realtime_tools
+  ${std_msgs_TARGETS}
+  "${typesupport_target}")
+pluginlib_export_plugin_description_file(controller_interface controller_plugins.xml)
 
-catkin_package(
-    CATKIN_DEPENDS pr2_controller_interface realtime_tools roscpp diagnostic_msgs pluginlib message_runtime std_msgs
-    INCLUDE_DIRS include
-    LIBRARIES ethercat_trigger_controllers
-)
+install(TARGETS ${PROJECT_NAME}_plugins
+  ARCHIVE DESTINATION lib LIBRARY DESTINATION lib RUNTIME DESTINATION bin)
+install(DIRECTORY include/${PROJECT_NAME} DESTINATION include/${PROJECT_NAME})
 
-add_definitions(-O3)
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  find_package(lifecycle_msgs REQUIRED)
+  ament_add_gtest(test_trigger_controllers test/test_trigger_controllers.cpp
+    ENV ROS_DOMAIN_ID=79 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST)
+  target_link_libraries(test_trigger_controllers ${PROJECT_NAME}_plugins ${lifecycle_msgs_TARGETS})
+endif()
 
-add_library(ethercat_trigger_controllers ${_srcs})
-target_link_libraries(ethercat_trigger_controllers ltdl ${catkin_LIBRARIES})
-add_dependencies(ethercat_trigger_controllers ${ethercat_trigger_controllers_EXPORTED_TARGETS})
-pr2_enable_rpath(ethercat_trigger_controllers)
-
-install(TARGETS ethercat_trigger_controllers
-   RUNTIME DESTINATION ${CATKIN_GLOBAL_BIN_DESTINATION}
-   ARCHIVE DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
-   LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION})
-
-install(DIRECTORY include/${PROJECT_NAME}/
-   DESTINATION ${CATKIN_PACKAGE_INCLUDE_DESTINATION})
-
-install(FILES controller_plugins.xml
-   DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})
+ament_export_dependencies(rosidl_default_runtime ${THIS_PACKAGE_DEPENDS})
+ament_package()

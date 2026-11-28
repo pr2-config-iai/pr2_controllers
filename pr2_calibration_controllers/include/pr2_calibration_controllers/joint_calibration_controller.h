@@ -32,58 +32,73 @@
  *  POSSIBILITY OF SUCH DAMAGE.
  *********************************************************************/
 
-#ifndef PR2_JOINT_CALIBRATION_CONTROLLER
-#define PR2_JOINT_CALIBRATION_CONTROLLER
+/* ROS 2 port of JointCalibrationController as a ros2_control controller (D47). The calibration is
+ * ROS 1's: a JointVelocityController (robot_mechanism_controllers, with ROS 1's first-update dt)
+ * searches the switch at `velocity` (positive for a rising edge, negative for a falling one); the
+ * actuator's zero offset becomes the switch's latched rising-edge position. Changes:
+ *  - ROS 1 worked on the mechanism model; here, through pr2_ros2_control's interfaces:
+ *    commands <joint>/effort, <joint>/calibrated (JointState::calibrated_) and
+ *    <actuator>/zero_offset; states <joint>/position, <joint>/velocity,
+ *    <actuator>/calibration_reading and <actuator>/calibration_rising_edge;
+ *  - the joint's reference position (the URDF edge) is set by pr2_ros2_control for every
+ *    calibrated joint when it starts (D8), not by this controller;
+ *  - "already calibrated" (a non-zero zero offset at load) and force_calibration are decided by
+ *    calibrate_pr2.py from <joint>/calibrated, because a ros2_control controller cannot read
+ *    interfaces before it is active; ~/is_calibrated answers for the active controller as before;
+ *  - after "Joint hit the falling edge instead of the rising edge" ROS 1 slept 1 s in the realtime
+ *    loop (which stalled the whole robot); here the controller waits 1 s of update time with zero
+ *    effort and then begins again;
+ *  - countdown_ starts at 0 (ROS 1 left it uninitialized);
+ *  - ROS 1's embedded velocity controller also published ~/state; it does not here.
+ */
+#ifndef PR2_CALIBRATION_CONTROLLERS__JOINT_CALIBRATION_CONTROLLER_H
+#define PR2_CALIBRATION_CONTROLLERS__JOINT_CALIBRATION_CONTROLLER_H
 
-#include <boost/scoped_ptr.hpp>
-#include <boost/shared_ptr.hpp>
+#include <atomic>
+#include <cstdint>
+#include <string>
 
-#include "ros/node_handle.h"
-#include "pr2_mechanism_model/robot.h"
+#include <controller_interface/controller_interface.hpp>
+#include <pr2_controllers_msgs/srv/query_calibration_state.hpp>
+
+#include "pr2_calibration_controllers/ros2_port.h"
 #include "robot_mechanism_controllers/joint_velocity_controller.h"
-#include "realtime_tools/realtime_publisher.h"
-#include "std_msgs/Empty.h"
-#include "pr2_controllers_msgs/QueryCalibrationState.h"
-
 
 namespace controller
 {
 
-class JointCalibrationController : public pr2_controller_interface::Controller
+class JointCalibrationController : public controller_interface::ControllerInterface
 {
 public:
-  JointCalibrationController();
-  virtual ~JointCalibrationController();
-
-  virtual bool init(pr2_mechanism_model::RobotState *robot, ros::NodeHandle &n);
-  virtual void starting();
-  virtual void update();
-
-  bool isCalibrated(pr2_controllers_msgs::QueryCalibrationState::Request& req, pr2_controllers_msgs::QueryCalibrationState::Response& resp);
-
+  controller_interface::CallbackReturn on_init() override;
+  controller_interface::CallbackReturn on_configure(const rclcpp_lifecycle::State & previous_state) override;
+  controller_interface::CallbackReturn on_activate(const rclcpp_lifecycle::State & previous_state) override;
+  controller_interface::CallbackReturn on_deactivate(const rclcpp_lifecycle::State & previous_state) override;
+  controller_interface::InterfaceConfiguration command_interface_configuration() const override;
+  controller_interface::InterfaceConfiguration state_interface_configuration() const override;
+  controller_interface::return_type update(const rclcpp::Time & time, const rclcpp::Duration & period) override;
 
 protected:
-  pr2_mechanism_model::RobotState* robot_;
-  ros::NodeHandle node_;
-  ros::Time last_publish_time_;
-  ros::ServiceServer is_calibrated_srv_;
-  boost::scoped_ptr<realtime_tools::RealtimePublisher<std_msgs::Empty> > pub_calibrated_;
+  using QueryCalibrationState = pr2_controllers_msgs::srv::QueryCalibrationState;
 
-  enum { INITIALIZED, BEGINNING, MOVING_TO_LOW, MOVING_TO_HIGH, CALIBRATED };
-  int state_;
-  int countdown_;
+  rclcpp::Service<QueryCalibrationState>::SharedPtr is_calibrated_srv_;
+  calibration::CalibratedPublisher pub_calibrated_;
 
-  double search_velocity_;
-  double original_position_;
+  enum { INITIALIZED, BEGINNING, MOVING_TO_LOW, MOVING_TO_HIGH, CALIBRATED, WAITING };
+  std::atomic<int> state_{INITIALIZED};
+  int countdown_ = 0;
+  int64_t wait_until_ns_ = 0;  // WAITING: begin again at this time
 
-  pr2_hardware_interface::Actuator *actuator_;
-  pr2_mechanism_model::JointState *joint_;
-  boost::shared_ptr<pr2_mechanism_model::Transmission> transmission_;
+  double search_velocity_ = 0.0;
+  double original_position_ = 0.0;
 
-  controller::JointVelocityController vc_;
+  std::string joint_name_, actuator_name_, transmission_name_;
+  double zero_offset_ = 0.0;  // what ROS 1 wrote to actuator_->state_.zero_offset_
+  bool calibrated_ = false;   // what ROS 1 wrote to joint_->calibrated_
+
+  JointVelocityController vc_;  // The joint velocity controller used to sweep the joint.
 };
 
-}
+}  // namespace controller
 
-
-#endif
+#endif  // PR2_CALIBRATION_CONTROLLERS__JOINT_CALIBRATION_CONTROLLER_H

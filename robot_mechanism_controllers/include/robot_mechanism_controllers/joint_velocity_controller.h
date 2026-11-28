@@ -32,107 +32,67 @@
  *  POSSIBILITY OF SUCH DAMAGE.
  *********************************************************************/
 
-#ifndef JOINT_VELOCITY_CONTROLLER_H
-#define JOINT_VELOCITY_CONTROLLER_H
+/* ROS 2 port of JointVelocityController, as the building block the calibration controllers embed
+ * (ROS 1's JointCalibrationController, WristCalibrationController, GripperCalibrationController and,
+ * through CasterController, CasterCalibrationController each held one and called setCommand() and
+ * update()). The control law is ROS 1's: effort = pid.computeCommand(command - velocity, dt) with
+ * Noetic control_toolbox::Pid (Ros1Pid). Changes:
+ *  - not a controller of its own (not a plugin): the owning controller reads the joint velocity
+ *    from its state interface, passes it in, and writes the returned effort to the joint's effort
+ *    command interface (ROS 1 added it to JointState::commanded_effort_, which the controller
+ *    manager had zeroed before);
+ *  - no ~/command subscription and no ~/state publisher (the owners never used them).
+ *
+ * Kept from ROS 1, on purpose: init(node, prefix) does not set the time of the "previous" update,
+ * exactly like ROS 1's init(robot, NodeHandle), which the calibration controllers used. Their first
+ * update() therefore runs with dt = the time since 0, i.e. since the epoch (about 1.7e9 s, ROS 1's
+ * robot time was ros::Time::now()), so i_error starts at dt * (command - velocity). Unless the
+ * velocity is exactly the command in that first sample, the i term sits at +-i_clamp until the
+ * controller is unloaded. Only init(pid, now) (ROS 1's init(robot, joint, pid)) starts the time at
+ * the current update time.
+ */
+#ifndef ROBOT_MECHANISM_CONTROLLERS__JOINT_VELOCITY_CONTROLLER_H
+#define ROBOT_MECHANISM_CONTROLLERS__JOINT_VELOCITY_CONTROLLER_H
 
-/**
-   @class pr2_controller_interface::JointVelocityController
-   @author Stuart Glaser
-   @brief Joint Velocity Controller
+#include <cstdint>
+#include <memory>
+#include <string>
 
-   This controller controls velocity using a pid loop.
+#include <rclcpp/time.hpp>
+#include <rclcpp_lifecycle/lifecycle_node.hpp>
 
-   @section ROS ROS interface
-
-   @param type Must be "JointVelocityController"
-   @param joint Name of the joint to control.
-   @param pid Contains the gains for the PID loop around velocity.  See: control_toolbox::Pid
-
-   Subscribes to:
-
-   - @b command (std_msgs::Float64) : The joint velocity to achieve
-
-   Publishes:
-
-   - @b state (robot_mechanism_controllers::JointControllerState) :
-     Current state of the controller, including pid error and gains.
-
-*/
-
-#include <ros/node_handle.h>
-#include <boost/scoped_ptr.hpp>
-
-#include "pr2_controller_interface/controller.h"
-#include "control_toolbox/pid.h"
-#include "control_toolbox/pid_gains_setter.h"
-
-// Services
-#include <std_msgs/Float64.h>
-
-//Realtime publisher
-#include <pr2_controllers_msgs/JointControllerState.h>
-#include <realtime_tools/realtime_publisher.h>
+#include "robot_mechanism_controllers/ros1_pid.h"
 
 namespace controller
 {
 
-class JointVelocityController : public pr2_controller_interface::Controller
+class JointVelocityController
 {
 public:
+  /// ROS 1 init(robot, NodeHandle n): the gains from <prefix>.p, .i, ... (n's "pid" namespace).
+  /// The previous update time stays 0 (see above). False without a p gain.
+  bool init(const std::shared_ptr<rclcpp_lifecycle::LifecycleNode> & node, const std::string & pid_prefix);
 
-  JointVelocityController();
-  ~JointVelocityController();
+  /// ROS 1 init(robot, joint_name, pid): these gains, previous update time = now.
+  void init(const Ros1Pid & pid, const rclcpp::Time & now);
 
-  bool init(pr2_mechanism_model::RobotState *robot, const std::string &joint_name, const control_toolbox::Pid &pid);
-  bool init(pr2_mechanism_model::RobotState *robot, ros::NodeHandle &n);
+  /// ROS 1 starting(): command 0, PID reset. (The calibration controllers never called it.)
+  void starting();
 
-  /*!
-   * \brief Give set position of the joint for next update: revolute (angle) and prismatic (position)
-   *
-   * \param double pos Velocity command to issue
-   */
-  void setCommand(double cmd);
+  /// Velocity to achieve.
+  void setCommand(double cmd) { command_ = cmd; }
+  void getCommand(double & cmd) const { cmd = command_; }
 
-  /*!
-   * \brief Get latest position command to the joint: revolute (angle) and prismatic (position).
-   */
-  void getCommand(double & cmd);
+  /// ROS 1 update(): returns the effort for the joint, given its measured velocity.
+  double update(const rclcpp::Time & time, double velocity);
 
-  /*!
-   * \brief Issues commands to the joint. Should be called at regular intervals
-   */
+  double command_ = 0.0;  ///< Last commanded velocity.
 
-  virtual void starting() {
-    command_ = 0.0;
-    pid_controller_.reset();
-  }
-  virtual void update();
-
-  void getGains(double &p, double &i, double &d, double &i_max, double &i_min);
-  void setGains(const double &p, const double &i, const double &d, const double &i_max, const double &i_min);
-
-  std::string getJointName();
-  pr2_mechanism_model::JointState *joint_state_;           /**< Joint we're controlling. */
-  ros::Duration dt_;
-
-  double command_;                                /**< Last commanded position. */
 private:
-  ros::NodeHandle node_;
-  pr2_mechanism_model::RobotState *robot_;                  /**< Pointer to robot structure. */
-  control_toolbox::Pid pid_controller_;           /**< Internal PID controller. */
-  ros::Time last_time_;                              /**< Last time stamp of update. */
-  int loop_count_;
-
-  friend class JointVelocityControllerNode;
-
-  boost::scoped_ptr<
-    realtime_tools::RealtimePublisher<
-      pr2_controllers_msgs::JointControllerState> > controller_state_publisher_ ;
-
-  ros::Subscriber sub_command_;
-  void setCommandCB(const std_msgs::Float64ConstPtr& msg);
+  Ros1Pid pid_controller_;
+  int64_t last_time_ns_ = 0;  ///< ROS 1 last_time_(0)
 };
 
-} // namespace
+}  // namespace controller
 
-#endif
+#endif  // ROBOT_MECHANISM_CONTROLLERS__JOINT_VELOCITY_CONTROLLER_H

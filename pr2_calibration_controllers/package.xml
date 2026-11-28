@@ -1,38 +1,36 @@
-<package>
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
   <name>pr2_calibration_controllers</name>
-  <version>1.10.18</version>
+  <version>2.0.0</version>
   <description>The pr2_calibration_controllers package contains the controllers
-     used to bring all the joints in the PR2 to a calibrated state.</description>
+     used to bring all the joints in the PR2 to a calibrated state. ROS 2 port (ros2_control):
+     JointCalibrationController, WristCalibrationController, GripperCalibrationController and
+     CasterCalibrationController; FakeCalibrationController is not built.</description>
   <maintainer email="ros-orphaned-packages@googlegroups.com">ROS Orphaned Package Maintainers</maintainer>
-
   <license>BSD</license>
-
   <url type="website">http://ros.org/wiki/pr2_calibration_controllers</url>
-  <!-- <url type="bugtracker"></url> -->
-
   <author>Stuart Glaser</author>
 
-  <buildtool_depend>catkin</buildtool_depend>
+  <buildtool_depend>ament_cmake</buildtool_depend>
 
-  <build_depend>std_msgs</build_depend>
-  <build_depend>pr2_controller_interface</build_depend>
-  <build_depend>roscpp</build_depend>
-  <build_depend>pr2_mechanism_model</build_depend>
-  <build_depend>realtime_tools</build_depend>
-  <build_depend>robot_mechanism_controllers</build_depend>
-  <build_depend>pr2_mechanism_controllers</build_depend>
-  <build_depend>pluginlib</build_depend>
+  <depend>controller_interface</depend>
+  <depend>hardware_interface</depend>
+  <depend>pluginlib</depend>
+  <depend>pr2_controllers_msgs</depend>
+  <depend>rclcpp</depend>
+  <depend>rclcpp_lifecycle</depend>
+  <depend>realtime_tools</depend>
+  <depend>robot_mechanism_controllers</depend>
+  <depend>std_msgs</depend>
+  <depend>tinyxml2_vendor</depend>
+  <depend>urdf</depend>
 
-  <run_depend>std_msgs</run_depend>
-  <run_depend>pr2_controller_interface</run_depend>
-  <run_depend>roscpp</run_depend>
-  <run_depend>pr2_mechanism_model</run_depend>
-  <run_depend>realtime_tools</run_depend>
-  <run_depend>robot_mechanism_controllers</run_depend>
-  <run_depend>pr2_mechanism_controllers</run_depend>
-  <run_depend>pluginlib</run_depend>
+  <test_depend>ament_cmake_gtest</test_depend>
+  <test_depend>pr2_mechanism_model</test_depend>
+  <test_depend>pr2_hardware_interface</test_depend>
 
   <export>
-    <pr2_controller_interface plugin="${prefix}/controller_plugins.xml"/>
+    <build_type>ament_cmake</build_type>
   </export>
 </package>

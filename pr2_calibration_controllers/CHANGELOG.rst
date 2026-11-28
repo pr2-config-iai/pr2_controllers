@@ -2,6 +2,24 @@
 Changelog for package pr2_calibration_controllers
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+2.0.0 (unreleased)
+------------------
+* Port to ROS 2 (Jazzy) as ros2_control controllers (decision D47 of pr2_ros2): Joint, Wrist,
+  Gripper and CasterCalibrationController, with ROS 1's state machines, parameters,
+  ``~/is_calibrated`` service and ``~/calibrated`` topic. FakeCalibrationController is not built.
+* The joints and actuators are reached through pr2_ros2_control's interfaces: joint effort and
+  ``calibrated`` commands, actuator ``zero_offset`` commands, and the actuators' position,
+  calibration reading and latched edges as GPIO state interfaces. The joints' reference positions
+  are set by pr2_ros2_control. WristTransmission's position math is read from the robot
+  description (``ros2_port.h``). CasterController is embedded in the caster calibration.
+* "Already calibrated" at load and ``force_calibration`` are decided by calibrate_pr2.py, because
+  a ros2_control controller cannot read interfaces before it is active.
+* The 1 s ``sleep`` after a wrong transition (joint and caster) is a 1 s wait with zero effort
+  instead of a stall of the realtime loop.
+* Kept as in ROS 1, on purpose: the embedded velocity controllers' first update integrates over
+  the time since the epoch, and the wrist roll search has no debounce and no direction check
+  (both recorded in D47).
+
 1.10.18 (2021-05-08)
 --------------------
 

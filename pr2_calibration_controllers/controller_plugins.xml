@@ -1,9 +1,16 @@
-<library path="lib/libpr2_calibration_controllers">
-
-  <class name="pr2_calibration_controllers/JointCalibrationController" type="controller::JointCalibrationController" base_class_type="pr2_controller_interface::Controller" />
-  <class name="pr2_calibration_controllers/CasterCalibrationController" type="controller::CasterCalibrationController" base_class_type="pr2_controller_interface::Controller" />
-  <class name="pr2_calibration_controllers/GripperCalibrationController" type="controller::GripperCalibrationController" base_class_type="pr2_controller_interface::Controller" />
-  <class name="pr2_calibration_controllers/WristCalibrationController" type="controller::WristCalibrationController" base_class_type="pr2_controller_interface::Controller" />
-  <class name="pr2_calibration_controllers/FakeCalibrationController" type="controller::FakeCalibrationController" base_class_type="pr2_controller_interface::Controller" />
-
-</library>
+<class_libraries>
+  <library path="pr2_calibration_controllers">
+    <class name="pr2_calibration_controllers/JointCalibrationController" type="controller::JointCalibrationController" base_class_type="controller_interface::ControllerInterface">
+      <description>ROS 1 JointCalibrationController: finds a joint's reference switch at a search velocity and sets the actuator's zero offset.</description>
+    </class>
+    <class name="pr2_calibration_controllers/CasterCalibrationController" type="controller::CasterCalibrationController" base_class_type="controller_interface::ControllerInterface">
+      <description>ROS 1 CasterCalibrationController: turns a caster (wheels rolling along) to its switch and sets the zero offset.</description>
+    </class>
+    <class name="pr2_calibration_controllers/GripperCalibrationController" type="controller::GripperCalibrationController" base_class_type="controller_interface::ControllerInterface">
+      <description>ROS 1 GripperCalibrationController: closes the gripper against its end stop and sets the zero offset there.</description>
+    </class>
+    <class name="pr2_calibration_controllers/WristCalibrationController" type="controller::WristCalibrationController" base_class_type="controller_interface::ControllerInterface">
+      <description>ROS 1 WristCalibrationController: finds the flex and roll switches of the differential wrist and sets both actuators' zero offsets.</description>
+    </class>
+  </library>
+</class_libraries>

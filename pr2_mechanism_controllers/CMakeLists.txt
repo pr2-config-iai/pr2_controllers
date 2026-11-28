@@ -14,7 +14,7 @@ find_package(eigen3_cmake_module REQUIRED)
 find_package(Eigen3 REQUIRED)
 set(THIS_PACKAGE_DEPENDS
   angles controller_interface geometry_msgs hardware_interface nav_msgs pluginlib
-  pr2_controllers_msgs rclcpp rclcpp_lifecycle realtime_tools std_msgs tf2_msgs urdf)
+  pr2_controllers_msgs rclcpp rclcpp_lifecycle realtime_tools robot_mechanism_controllers std_msgs tf2_msgs urdf)
 foreach(dep IN ITEMS ${THIS_PACKAGE_DEPENDS})
   find_package(${dep} REQUIRED)
 endforeach()
@@ -52,6 +52,7 @@ target_link_libraries(${PROJECT_NAME}_base PUBLIC
   rclcpp::rclcpp
   rclcpp_lifecycle::rclcpp_lifecycle
   realtime_tools::realtime_tools
+  robot_mechanism_controllers::robot_mechanism_controllers
   urdf::urdf
   ${geometry_msgs_TARGETS} ${nav_msgs_TARGETS} ${std_msgs_TARGETS} ${tf2_msgs_TARGETS})
 
@@ -69,6 +70,7 @@ target_link_libraries(${PROJECT_NAME}_gripper PUBLIC
   rclcpp::rclcpp
   rclcpp_lifecycle::rclcpp_lifecycle
   realtime_tools::realtime_tools
+  robot_mechanism_controllers::robot_mechanism_controllers
   urdf::urdf
   ${pr2_controllers_msgs_TARGETS})
 

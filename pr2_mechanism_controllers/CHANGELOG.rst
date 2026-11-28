@@ -14,7 +14,9 @@ Changelog for package pr2_mechanism_controllers
 * The control and odometry math is ROS 1's (IAI's noetic-devel, with the feedforward terms and
   the wheel PID call order of 2024). Noetic's ``control_toolbox::Pid::computeCommand(error,
   error_dot, dt)`` and ``filters::MultiChannelTransferFunctionFilter`` are reproduced in
-  ``ros1_compat.h`` so that the efforts are the same numbers.
+  ``ros1_compat.h`` so that the efforts are the same numbers (the Pid, ``Ros1Pid``, now lives in
+  robot_mechanism_controllers' ``ros1_pid.h``, which ``ros1_compat.h`` includes; hence the new
+  dependency on robot_mechanism_controllers, which ROS 1 also had).
 * Joints come from ros2_control interfaces: position, velocity and effort state, effort command
   (the odometry reads position and velocity only). Geometry from the URDF as before.
 * Parameters are the ROS 1 names with ``.`` for ``/`` (for example

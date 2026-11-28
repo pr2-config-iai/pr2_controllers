@@ -32,245 +32,247 @@
  *  POSSIBILITY OF SUCH DAMAGE.
  *********************************************************************/
 
+/* ROS 2 port, see joint_calibration_controller.h. update() is ROS 1's. */
 #include "pr2_calibration_controllers/joint_calibration_controller.h"
-#include "ros/time.h"
-#include "pluginlib/class_list_macros.hpp"
 
-PLUGINLIB_EXPORT_CLASS(controller::JointCalibrationController, pr2_controller_interface::Controller)
+#include <pluginlib/class_list_macros.hpp>
+#include <urdf/model.h>
 
-using namespace std;
-
-namespace controller {
-
-JointCalibrationController::JointCalibrationController()
-: robot_(NULL), last_publish_time_(0),
-  actuator_(NULL), joint_(NULL)
+namespace controller
 {
+
+namespace
+{
+// Interface order (command_ and state_interface_configuration).
+constexpr size_t CMD_EFFORT = 0, CMD_CALIBRATED = 1, CMD_ZERO_OFFSET = 2;
+constexpr size_t POSITION = 0, VELOCITY = 1, CALIBRATION_READING = 2, RISING_EDGE = 3;
+}  // namespace
+
+controller_interface::CallbackReturn JointCalibrationController::on_init()
+{
+  try {
+    auto_declare<std::string>("joint", "");
+    auto_declare<std::string>("actuator", "");
+    auto_declare<std::string>("transmission", "");
+  } catch (const std::exception & e) {
+    RCLCPP_ERROR(get_node()->get_logger(), "Exception while declaring parameters: %s", e.what());
+    return controller_interface::CallbackReturn::ERROR;
+  }
+  return controller_interface::CallbackReturn::SUCCESS;
 }
 
-JointCalibrationController::~JointCalibrationController()
+controller_interface::CallbackReturn JointCalibrationController::on_configure(const rclcpp_lifecycle::State &)
 {
-}
-
-bool JointCalibrationController::init(pr2_mechanism_model::RobotState *robot, ros::NodeHandle &n)
-{
-  robot_ = robot;
-  node_ = n;
+  auto node = get_node();
+  auto logger = node->get_logger();
+  const char * ns = node->get_fully_qualified_name();
+  const std::string & description = get_robot_description();
+  urdf::Model model;
+  if (!model.initString(description)) {
+    RCLCPP_ERROR(logger, "Could not parse the robot description (namespace: %s)", ns);
+    return controller_interface::CallbackReturn::ERROR;
+  }
 
   // Joint
-  std::string joint_name;
-  if (!node_.getParam("joint", joint_name))
-  {
-    ROS_ERROR("No joint given (namespace: %s)", node_.getNamespace().c_str());
-    return false;
+  joint_name_ = node->get_parameter("joint").as_string();
+  if (joint_name_.empty()) {
+    RCLCPP_ERROR(logger, "No joint given (namespace: %s)", ns);
+    return controller_interface::CallbackReturn::ERROR;
   }
-  if (!(joint_ = robot->getJointState(joint_name)))
-  {
-    ROS_ERROR("Could not find joint %s (namespace: %s)",
-              joint_name.c_str(), node_.getNamespace().c_str());
-    return false;
+  auto joint = model.getJoint(joint_name_);
+  if (!joint) {
+    RCLCPP_ERROR(logger, "Could not find joint %s (namespace: %s)", joint_name_.c_str(), ns);
+    return controller_interface::CallbackReturn::ERROR;
   }
-  if (!joint_->joint_->calibration)
-  {
-    ROS_ERROR("Joint %s has no calibration reference position specified (namespace: %s)",
-              joint_name.c_str(), node_.getNamespace().c_str());
-    return false;
+  if (!joint->calibration) {
+    RCLCPP_ERROR(logger, "Joint %s has no calibration reference position specified (namespace: %s)",
+                 joint_name_.c_str(), ns);
+    return controller_interface::CallbackReturn::ERROR;
   }
 
   // Actuator
-  std::string actuator_name;
-  if (!node_.getParam("actuator", actuator_name))
-  {
-    ROS_ERROR("No actuator given (namespace: %s)", node_.getNamespace().c_str());
-    return false;
+  actuator_name_ = node->get_parameter("actuator").as_string();
+  if (actuator_name_.empty()) {
+    RCLCPP_ERROR(logger, "No actuator given (namespace: %s)", ns);
+    return controller_interface::CallbackReturn::ERROR;
   }
-  if (!(actuator_ = robot->model_->getActuator(actuator_name)))
-  {
-    ROS_ERROR("Could not find actuator %s (namespace: %s)",
-              actuator_name.c_str(), node_.getNamespace().c_str());
-    return false;
+  if (!calibration::hasActuator(description, actuator_name_)) {
+    RCLCPP_ERROR(logger, "Could not find actuator %s (namespace: %s)", actuator_name_.c_str(), ns);
+    return controller_interface::CallbackReturn::ERROR;
   }
-
-  bool force_calibration = false;
-  node_.getParam("force_calibration", force_calibration);
 
   state_ = INITIALIZED;
-  joint_->calibrated_ = false;
-  if (actuator_->state_.zero_offset_ != 0) 
-  {
-    if (force_calibration)
-    {
-      ROS_INFO("Joint %s will be recalibrated, but was already calibrated at offset %f", 
-               joint_name.c_str(), actuator_->state_.zero_offset_);
-    }
-    else
-    {
-      ROS_INFO("Joint %s is already calibrated at offset %f", 
-               joint_name.c_str(), actuator_->state_.zero_offset_);
-      state_ = CALIBRATED;
-      joint_->calibrated_ = true;
-    }
-  }
-  else{
-    ROS_INFO("Joint %s is not yet calibrated", joint_name.c_str());
-  }
+  calibrated_ = false;
 
   // Transmission
-  std::string transmission_name;
-  if (!node_.getParam("transmission", transmission_name))
-  {
-    ROS_ERROR("No transmission given (namespace: %s)", node_.getNamespace().c_str());
-    return false;
+  transmission_name_ = node->get_parameter("transmission").as_string();
+  if (transmission_name_.empty()) {
+    RCLCPP_ERROR(logger, "No transmission given (namespace: %s)", ns);
+    return controller_interface::CallbackReturn::ERROR;
   }
-  if (!(transmission_ = robot->model_->getTransmission(transmission_name)))
-  {
-    ROS_ERROR("Could not find transmission %s (namespace: %s)",
-              transmission_name.c_str(), node_.getNamespace().c_str());
-    return false;
+  if (!calibration::hasTransmission(description, transmission_name_)) {
+    RCLCPP_ERROR(logger, "Could not find transmission %s (namespace: %s)", transmission_name_.c_str(), ns);
+    return controller_interface::CallbackReturn::ERROR;
   }
 
-  if (!node_.getParam("velocity", search_velocity_))
-  {
-    ROS_ERROR("Velocity value was not specified (namespace: %s)", node_.getNamespace().c_str());
-    return false;
+  if (!node->has_parameter("velocity")) {
+    node->declare_parameter("velocity", rclcpp::ParameterValue(), rcl_interfaces::msg::ParameterDescriptor().set__dynamic_typing(true));
   }
+  rclcpp::Parameter velocity;
+  if (!node->get_parameter("velocity", velocity) || velocity.get_type() == rclcpp::ParameterType::PARAMETER_NOT_SET) {
+    RCLCPP_ERROR(logger, "Velocity value was not specified (namespace: %s)", ns);
+    return controller_interface::CallbackReturn::ERROR;
+  }
+  search_velocity_ = velocity.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER ? velocity.as_int() : velocity.as_double();
 
   // check if calibration fields are supported by this controller
-  if (!joint_->joint_->calibration->falling && !joint_->joint_->calibration->rising){
-    ROS_ERROR("No rising or falling edge is specified for calibration of joint %s. Note that the reference_position is not used any more", joint_name.c_str());
-    return false;
+  if (!joint->calibration->falling && !joint->calibration->rising) {
+    RCLCPP_ERROR(logger, "No rising or falling edge is specified for calibration of joint %s. Note that the reference_position is not used any more", joint_name_.c_str());
+    return controller_interface::CallbackReturn::ERROR;
   }
-  if (joint_->joint_->calibration->falling && joint_->joint_->calibration->rising && joint_->joint_->type != urdf::Joint::CONTINUOUS){
-    ROS_ERROR("Both rising and falling edge are specified for non-continuous joint %s. This is not supported.", joint_name.c_str());
-    return false;
+  if (joint->calibration->falling && joint->calibration->rising && joint->type != urdf::Joint::CONTINUOUS) {
+    RCLCPP_ERROR(logger, "Both rising and falling edge are specified for non-continuous joint %s. This is not supported.", joint_name_.c_str());
+    return controller_interface::CallbackReturn::ERROR;
   }
-  if (search_velocity_ < 0){
+  if (search_velocity_ < 0) {
     search_velocity_ *= -1;
-    ROS_ERROR("Negative search velocity is not supported for joint %s. Making the search velocity positive.", joint_name.c_str());
+    RCLCPP_ERROR(logger, "Negative search velocity is not supported for joint %s. Making the search velocity positive.", joint_name_.c_str());
   }
 
   // finds search velocity based on rising or falling edge
-  if (joint_->joint_->calibration->falling && joint_->joint_->calibration->rising){
-    joint_->reference_position_ = *(joint_->joint_->calibration->rising);
-    ROS_DEBUG("Using positive search velocity for joint %s", joint_name.c_str());
-  }
-  else if (joint_->joint_->calibration->falling){
-    joint_->reference_position_ = *(joint_->joint_->calibration->falling);
+  if (joint->calibration->falling && joint->calibration->rising) {
+    RCLCPP_DEBUG(logger, "Using positive search velocity for joint %s", joint_name_.c_str());
+  } else if (joint->calibration->falling) {
     search_velocity_ *= -1.0;
-    ROS_DEBUG("Using negative search velocity for joint %s", joint_name.c_str());
+    RCLCPP_DEBUG(logger, "Using negative search velocity for joint %s", joint_name_.c_str());
+  } else if (joint->calibration->rising) {
+    RCLCPP_DEBUG(logger, "Using positive search velocity for joint %s", joint_name_.c_str());
   }
-  else if (joint_->joint_->calibration->rising){
-    joint_->reference_position_ = *(joint_->joint_->calibration->rising);
-    ROS_DEBUG("Using positive search velocity for joint %s", joint_name.c_str());
-  }
-
 
   // Contained velocity controller
-  if (!vc_.init(robot, node_))
-    return false;
+  if (!vc_.init(node, "pid")) {
+    RCLCPP_ERROR(logger, "No p gain specified for pid. Namespace: %s.pid", ns);
+    return controller_interface::CallbackReturn::ERROR;
+  }
 
   // advertise service to check calibration
-  is_calibrated_srv_ = node_.advertiseService("is_calibrated", &JointCalibrationController::isCalibrated, this);
+  is_calibrated_srv_ = node->create_service<QueryCalibrationState>(
+    "~/is_calibrated", [this](const std::shared_ptr<QueryCalibrationState::Request>,
+                              std::shared_ptr<QueryCalibrationState::Response> resp) {
+      RCLCPP_DEBUG(get_node()->get_logger(), "Is calibrated service %d", state_ == CALIBRATED);
+      resp->is_calibrated = (state_ == CALIBRATED);
+    });
 
   // "Calibrated" topic
-  pub_calibrated_.reset(new realtime_tools::RealtimePublisher<std_msgs::Empty>(node_, "calibrated", 1));
-
-
-  return true;
+  pub_calibrated_.init(node);
+  return controller_interface::CallbackReturn::SUCCESS;
 }
 
-
-void JointCalibrationController::starting()
+controller_interface::InterfaceConfiguration JointCalibrationController::command_interface_configuration() const
 {
+  return {controller_interface::interface_configuration_type::INDIVIDUAL,
+          {joint_name_ + "/effort", joint_name_ + "/calibrated", actuator_name_ + "/zero_offset"}};
+}
+
+controller_interface::InterfaceConfiguration JointCalibrationController::state_interface_configuration() const
+{
+  return {controller_interface::interface_configuration_type::INDIVIDUAL,
+          {joint_name_ + "/position", joint_name_ + "/velocity", actuator_name_ + "/calibration_reading",
+           actuator_name_ + "/calibration_rising_edge"}};
+}
+
+controller_interface::CallbackReturn JointCalibrationController::on_activate(const rclcpp_lifecycle::State &)
+{
+  // ROS 1 starting()
   state_ = INITIALIZED;
-  joint_->calibrated_ = false;
-  actuator_->state_.zero_offset_ = 0.0;
+  calibrated_ = false;
+  zero_offset_ = 0.0;
+  (void)command_interfaces_[CMD_EFFORT].set_value(0.0);
+  (void)command_interfaces_[CMD_CALIBRATED].set_value(0.0);
+  (void)command_interfaces_[CMD_ZERO_OFFSET].set_value(zero_offset_);
+  return controller_interface::CallbackReturn::SUCCESS;
 }
 
-
-bool JointCalibrationController::isCalibrated(pr2_controllers_msgs::QueryCalibrationState::Request& req,
-					      pr2_controllers_msgs::QueryCalibrationState::Response& resp)
+controller_interface::CallbackReturn JointCalibrationController::on_deactivate(const rclcpp_lifecycle::State &)
 {
-  ROS_DEBUG("Is calibrated service %d", state_ == CALIBRATED);
-  resp.is_calibrated = (state_ == CALIBRATED);
-  return true;
+  // The flag and the offset stay as they are (the hardware only applies them while claimed).
+  (void)command_interfaces_[CMD_EFFORT].set_value(0.0);
+  return controller_interface::CallbackReturn::SUCCESS;
 }
 
-
-void JointCalibrationController::update()
+controller_interface::return_type JointCalibrationController::update(const rclcpp::Time & time, const rclcpp::Duration &)
 {
-  assert(joint_);
-  assert(actuator_);
+  const double position = calibration::value(state_interfaces_[POSITION]);
+  const double velocity = calibration::value(state_interfaces_[VELOCITY]);
+  const int calibration_reading = static_cast<int>(calibration::value(state_interfaces_[CALIBRATION_READING]));
+  double effort = 0.0;
 
-  switch(state_)
-  {
-  case INITIALIZED:
-    vc_.setCommand(0.0);
-    state_ = BEGINNING;
-    break;
-  case BEGINNING:
-    if (actuator_->state_.calibration_reading_ & 1)
-      state_ = MOVING_TO_LOW;
-    else{
-      state_ = MOVING_TO_HIGH;
-      original_position_ = joint_->position_;
-    }
-    break;
-  case MOVING_TO_LOW:
-    vc_.setCommand(-search_velocity_);
-    if (!(actuator_->state_.calibration_reading_ & 1))
-    {
-      if (--countdown_ <= 0){
-        state_ = MOVING_TO_HIGH;
-	original_position_ = joint_->position_;
-      }
-    }
-    else
-      countdown_ = 200;
-    break;
-  case MOVING_TO_HIGH: {
-    vc_.setCommand(search_velocity_);
-
-    if (actuator_->state_.calibration_reading_ & 1)
-    {
-      // detect when we hit the wrong transition because someone pushed the joint during calibration
-      if ((search_velocity_ > 0.0 && (joint_->position_ - original_position_) < 0) ||
-	  (search_velocity_ < 0.0 && (joint_->position_ - original_position_) > 0))
-	{
-	  state_ = BEGINNING;
-	  ROS_ERROR("Joint hit the falling edge instead of the rising edge. Calibrating again...");
-	  ros::Duration(1.0).sleep();  // give joint some time to move away from transition
-	  break;
-	}
-
-      pr2_hardware_interface::Actuator a;
-      pr2_mechanism_model::JointState j;
-
-      // store position of flag in actuator 
-      actuator_->state_.zero_offset_ = actuator_->state_.last_calibration_rising_edge_;
-
-      // mark the joint as calibrated
-      joint_->calibrated_ = true;
-
-      state_ = CALIBRATED;
+  switch (state_) {
+    case INITIALIZED:
       vc_.setCommand(0.0);
-    }
-    break;
-  }
-  case CALIBRATED:
-    if (pub_calibrated_) {
-      if (last_publish_time_ + ros::Duration(0.5) < robot_->getTime()){
-	assert(pub_calibrated_);
-	if (pub_calibrated_->trylock()) {
-	  last_publish_time_ = robot_->getTime();
-	  pub_calibrated_->unlockAndPublish();
-	}
+      state_ = BEGINNING;
+      break;
+    case BEGINNING:
+      if (calibration_reading & 1) {
+        state_ = MOVING_TO_LOW;
+      } else {
+        state_ = MOVING_TO_HIGH;
+        original_position_ = position;
       }
+      break;
+    case MOVING_TO_LOW:
+      vc_.setCommand(-search_velocity_);
+      if (!(calibration_reading & 1)) {
+        if (--countdown_ <= 0) {
+          state_ = MOVING_TO_HIGH;
+          original_position_ = position;
+        }
+      } else {
+        countdown_ = 200;
+      }
+      break;
+    case MOVING_TO_HIGH: {
+      vc_.setCommand(search_velocity_);
+      if (calibration_reading & 1) {
+        // detect when we hit the wrong transition because someone pushed the joint during calibration
+        if ((search_velocity_ > 0.0 && (position - original_position_) < 0) ||
+            (search_velocity_ < 0.0 && (position - original_position_) > 0)) {
+          RCLCPP_ERROR(get_node()->get_logger(), "Joint hit the falling edge instead of the rising edge. Calibrating again...");
+          // ROS 1: state_ = BEGINNING after ros::Duration(1.0).sleep() in the realtime loop.
+          state_ = WAITING;
+          wait_until_ns_ = time.nanoseconds() + 1000000000LL;  // give joint some time to move away from transition
+          break;
+        }
+
+        // store position of flag in actuator
+        zero_offset_ = calibration::value(state_interfaces_[RISING_EDGE]);
+        // mark the joint as calibrated
+        calibrated_ = true;
+        state_ = CALIBRATED;
+        vc_.setCommand(0.0);
+      }
+      break;
     }
-    break;
+    case CALIBRATED:
+      pub_calibrated_.publish(time);
+      break;
+    case WAITING:
+      if (time.nanoseconds() >= wait_until_ns_) {
+        state_ = BEGINNING;
+      }
+      break;
   }
 
-  if (state_ != CALIBRATED)
-    vc_.update();
+  if (state_ != CALIBRATED && state_ != WAITING) {
+    effort = vc_.update(time, velocity);
+  }
+
+  (void)command_interfaces_[CMD_EFFORT].set_value(effort);
+  (void)command_interfaces_[CMD_CALIBRATED].set_value(calibrated_ ? 1.0 : 0.0);
+  (void)command_interfaces_[CMD_ZERO_OFFSET].set_value(zero_offset_);
+  return controller_interface::return_type::OK;
 }
-} // namespace
+
+}  // namespace controller
+
+PLUGINLIB_EXPORT_CLASS(controller::JointCalibrationController, controller_interface::ControllerInterface)

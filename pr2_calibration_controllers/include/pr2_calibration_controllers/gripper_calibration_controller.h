@@ -32,57 +32,68 @@
  *  POSSIBILITY OF SUCH DAMAGE.
  *********************************************************************/
 
-#pragma once
+/* ROS 2 port of GripperCalibrationController as a ros2_control controller (D47). The calibration
+ * is ROS 1's: close at `velocity` (JointVelocityController with ROS 1's first-update dt) until the
+ * gripper has stood still for 100 cycles, back off for 1000 cycles, close again until still for
+ * 500 cycles, and take the actuator position there as its zero offset. Changes:
+ *  - through pr2_ros2_control's interfaces: commands <joint>/effort, <joint>/calibrated and
+ *    <actuator>/zero_offset; states <joint>/velocity and <actuator>/actuator_position;
+ *  - other_joints are checked against the robot description, but not set: <joint>/calibrated
+ *    sets the calibrated flag of every joint of the gripper transmission, which includes them;
+ *  - "already calibrated" and force_calibration: see JointCalibrationController (calibrate_pr2.py
+ *    decides);
+ *  - no ~/state topic of the embedded velocity controller.
+ */
+#ifndef PR2_CALIBRATION_CONTROLLERS__GRIPPER_CALIBRATION_CONTROLLER_H
+#define PR2_CALIBRATION_CONTROLLERS__GRIPPER_CALIBRATION_CONTROLLER_H
 
-#include <boost/scoped_ptr.hpp>
+#include <atomic>
+#include <string>
+#include <vector>
 
-#include "pr2_mechanism_model/robot.h"
+#include <controller_interface/controller_interface.hpp>
+#include <pr2_controllers_msgs/srv/query_calibration_state.hpp>
+
+#include "pr2_calibration_controllers/ros2_port.h"
 #include "robot_mechanism_controllers/joint_velocity_controller.h"
-#include "realtime_tools/realtime_publisher.h"
-#include "std_msgs/Empty.h"
-#include "pr2_controllers_msgs/QueryCalibrationState.h"
 
 namespace controller
 {
 
-class GripperCalibrationController : public pr2_controller_interface::Controller
+class GripperCalibrationController : public controller_interface::ControllerInterface
 {
 public:
-  GripperCalibrationController();
-  ~GripperCalibrationController();
-
-  virtual bool init(pr2_mechanism_model::RobotState *robot, ros::NodeHandle &n);
-  virtual void starting();
-  virtual void update();
-
-  bool isCalibrated(pr2_controllers_msgs::QueryCalibrationState::Request& req, pr2_controllers_msgs::QueryCalibrationState::Response& resp);
-
+  controller_interface::CallbackReturn on_init() override;
+  controller_interface::CallbackReturn on_configure(const rclcpp_lifecycle::State & previous_state) override;
+  controller_interface::CallbackReturn on_activate(const rclcpp_lifecycle::State & previous_state) override;
+  controller_interface::CallbackReturn on_deactivate(const rclcpp_lifecycle::State & previous_state) override;
+  controller_interface::InterfaceConfiguration command_interface_configuration() const override;
+  controller_interface::InterfaceConfiguration state_interface_configuration() const override;
+  controller_interface::return_type update(const rclcpp::Time & time, const rclcpp::Duration & period) override;
 
 protected:
+  using QueryCalibrationState = pr2_controllers_msgs::srv::QueryCalibrationState;
 
   enum { INITIALIZED, BEGINNING, STARTING, CLOSING, BACK_OFF, CLOSING_SLOWLY, CALIBRATED };
-  int state_;
-  int count_;
-  int stop_count_;
+  std::atomic<int> state_{INITIALIZED};
+  int count_ = 0;
+  int stop_count_ = 0;
 
-  ros::NodeHandle node_;
-  pr2_mechanism_model::RobotState *robot_;
-  ros::Time last_publish_time_;
-  ros::ServiceServer is_calibrated_srv_;
-  boost::scoped_ptr<realtime_tools::RealtimePublisher<std_msgs::Empty> > pub_calibrated_;
+  rclcpp::Service<QueryCalibrationState>::SharedPtr is_calibrated_srv_;
+  calibration::CalibratedPublisher pub_calibrated_;
 
-  double search_velocity_;
-  pr2_hardware_interface::Actuator *actuator_;
-  pr2_mechanism_model::JointState *joint_;
-  std::vector<pr2_mechanism_model::JointState*> other_joints_;
+  double search_velocity_ = 0.0;
+  std::string joint_name_, actuator_name_;
+  std::vector<std::string> other_joints_;
+  double stopped_velocity_tolerance_ = 0.0001;
 
-  double init_time;
-  double stopped_velocity_tolerance_;
+  // What ROS 1 wrote to the actuator's zero offset and the joints' calibrated flags.
+  double zero_offset_ = 0.0;
+  bool calibrated_ = false;
 
-  controller::JointVelocityController vc_; /** The joint velocity controller used to sweep the joint.*/
+  JointVelocityController vc_;  // The joint velocity controller used to sweep the joint.
 };
 
+}  // namespace controller
 
-}
-
-
+#endif  // PR2_CALIBRATION_CONTROLLERS__GRIPPER_CALIBRATION_CONTROLLER_H

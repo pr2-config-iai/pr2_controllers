@@ -1,62 +1,58 @@
-# http://ros.org/doc/groovy/api/catkin/html/user_guide/supposed.html
-cmake_minimum_required(VERSION 2.8.3)
+cmake_minimum_required(VERSION 3.8)
 project(robot_mechanism_controllers)
 
-# Load catkin and all dependencies required for this package
-find_package(catkin REQUIRED COMPONENTS  roscpp angles filters tf tf_conversions  eigen_conversions pluginlib actionlib std_msgs geometry_msgs diagnostic_msgs trajectory_msgs pr2_controllers_msgs pr2_controller_interface pr2_controller_manager kdl_parser pr2_mechanism_model control_toolbox realtime_tools message_filters control_msgs message_generation)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  add_compile_options(-Wall -Wextra -Wno-unused-parameter)
+endif()
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)  # ROS 1 built with -O3
+endif()
 
+find_package(ament_cmake REQUIRED)
+set(THIS_PACKAGE_DEPENDS
+  angles controller_interface hardware_interface pluginlib pr2_controllers_msgs rclcpp
+  rclcpp_lifecycle realtime_tools std_msgs urdf)
+foreach(dep IN ITEMS ${THIS_PACKAGE_DEPENDS})
+  find_package(${dep} REQUIRED)
+endforeach()
 
-add_message_files(
-   DIRECTORY msg
-   FILES
-   JTCartesianControllerState.msg
+# Ported: JointPositionController (plugin), JointVelocityController (embedded by the calibration
+# controllers), Ros1Pid (header only). The other ROS 1 sources here are not built.
+add_library(${PROJECT_NAME} SHARED
+  src/joint_position_controller.cpp
+  src/joint_velocity_controller.cpp
 )
+target_compile_features(${PROJECT_NAME} PUBLIC cxx_std_17)
+target_include_directories(${PROJECT_NAME} PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include/${PROJECT_NAME}>)
+target_link_libraries(${PROJECT_NAME} PUBLIC
+  angles::angles
+  controller_interface::controller_interface
+  hardware_interface::hardware_interface
+  pluginlib::pluginlib
+  rclcpp::rclcpp
+  rclcpp_lifecycle::rclcpp_lifecycle
+  realtime_tools::realtime_tools
+  urdf::urdf
+  ${pr2_controllers_msgs_TARGETS} ${std_msgs_TARGETS})
 
-find_package(Boost REQUIRED)
-include_directories(include ${Boost_INCLUDE_DIRS} ${catkin_INCLUDE_DIRS})
+pluginlib_export_plugin_description_file(controller_interface controller_plugins.xml)
 
-generate_messages(DEPENDENCIES geometry_msgs std_msgs)
+install(TARGETS ${PROJECT_NAME} EXPORT export_${PROJECT_NAME}
+  ARCHIVE DESTINATION lib LIBRARY DESTINATION lib RUNTIME DESTINATION bin)
+install(FILES
+  include/robot_mechanism_controllers/joint_position_controller.h
+  include/robot_mechanism_controllers/joint_velocity_controller.h
+  include/robot_mechanism_controllers/ros1_pid.h
+  DESTINATION include/${PROJECT_NAME}/robot_mechanism_controllers)
 
-catkin_package(
-   CATKIN_DEPENDS  roscpp angles filters tf tf_conversions  eigen_conversions pluginlib actionlib std_msgs geometry_msgs diagnostic_msgs trajectory_msgs pr2_controllers_msgs pr2_controller_interface pr2_controller_manager kdl_parser pr2_mechanism_model control_toolbox realtime_tools message_filters control_msgs message_runtime
-   INCLUDE_DIRS include
-   LIBRARIES robot_mechanism_controllers
-)
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_ros1_pid test/test_ros1_pid.cpp)
+  target_link_libraries(test_ros1_pid ${PROJECT_NAME})
+endif()
 
-string(REPLACE "." ";" VERSION_LIST ${actionlib_VERSION})
-list(GET VERSION_LIST 0 actionlib_VERSION_MAJOR)
-list(GET VERSION_LIST 1 actionlib_VERSION_MINOR)
-list(GET VERSION_LIST 2 actionlib_VERSION_PATCH)
-add_definitions(-O3 -Dactionlib_VERSION=${actionlib_VERSION} -Dactionlib_VERSION_MAJOR=${actionlib_VERSION_MAJOR} -Dactionlib_VERSION_MINOR=${actionlib_VERSION_MINOR} -Dactionlib_VERSION_PATCH=${actionlib_VERSION_PATCH})
-
-add_library(robot_mechanism_controllers
-    src/cartesian_pose_controller.cpp
-    src/cartesian_twist_controller.cpp
-    src/cartesian_wrench_controller.cpp
-    src/joint_effort_controller.cpp
-    src/joint_position_controller.cpp
-    src/joint_velocity_controller.cpp
-    src/joint_group_velocity_controller.cpp
-    src/joint_spline_trajectory_controller.cpp
-    src/joint_trajectory_action_controller.cpp
-    src/jt_cartesian_controller.cpp
-)
-target_link_libraries(robot_mechanism_controllers ltdl ${Boost_LIBRARIES}
-   ${catkin_LIBRARIES})
-add_dependencies(robot_mechanism_controllers
-   ${robot_mechanism_controllers_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
-pr2_enable_rpath(robot_mechanism_controllers)
-
-install(TARGETS robot_mechanism_controllers
-   RUNTIME DESTINATION ${CATKIN_GLOBAL_BIN_DESTINATION}
-   ARCHIVE DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
-   LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION})
-
-install(DIRECTORY include/${PROJECT_NAME}/
-   DESTINATION ${CATKIN_PACKAGE_INCLUDE_DESTINATION})
-
-install(FILES controller_plugins.xml
-   DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})
-
-install(PROGRAMS scripts/effort.py posture.py
-  DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
+ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
+ament_export_dependencies(${THIS_PACKAGE_DEPENDS})
+ament_package()

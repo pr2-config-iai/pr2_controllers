@@ -32,9 +32,10 @@
  *  POSSIBILITY OF SUCH DAMAGE.
  */
 /* The two ROS 1 building blocks the base controller used, reproduced so that the port computes
- * the same numbers: control_toolbox::Pid::computeCommand(error, error_dot, dt) as in Noetic
- * (control_toolbox 1.18, antiwindup off) and filters::MultiChannelTransferFunctionFilter. The
- * ROS 2 control_toolbox Pid clamps and integrates differently.
+ * the same numbers: control_toolbox::Pid as in Noetic (antiwindup off; Ros1Pid, now in
+ * robot_mechanism_controllers/ros1_pid.h, which the calibration controllers share) and
+ * filters::MultiChannelTransferFunctionFilter. The ROS 2 control_toolbox Pid clamps and
+ * integrates differently.
  */
 #ifndef PR2_MECHANISM_CONTROLLERS__ROS1_COMPAT_H
 #define PR2_MECHANISM_CONTROLLERS__ROS1_COMPAT_H
@@ -45,71 +46,10 @@
 #include <string>
 #include <vector>
 
-#include <rclcpp_lifecycle/lifecycle_node.hpp>
+#include <robot_mechanism_controllers/ros1_pid.h>
 
 namespace controller
 {
-
-/// Noetic control_toolbox::Pid, computeCommand(error, error_dot, dt) with antiwindup false.
-struct Ros1Pid
-{
-  double p_gain = 0.0, i_gain = 0.0, d_gain = 0.0, i_max = 0.0, i_min = 0.0;
-  double i_error = 0.0;
-
-  void reset() { i_error = 0.0; }
-
-  double computeCommand(double error, double error_dot, double dt)
-  {
-    if (dt == 0.0 || std::isnan(error) || std::isinf(error) || std::isnan(error_dot) || std::isinf(error_dot)) {
-      return 0.0;
-    }
-    double p_term = p_gain * error;
-    i_error += dt * error;
-    double i_term = std::clamp(i_gain * i_error, i_min, i_max);
-    double d_term = d_gain * error_dot;
-    return p_term + i_term + d_term;
-  }
-
-  /**
-   * Reads <prefix>.p, .i, .d, .i_clamp and, if given, .i_clamp_min/.i_clamp_max like ROS 1's
-   * Pid::init(NodeHandle). Returns false without a p gain, as ROS 1 did.
-   */
-  bool init(const std::shared_ptr<rclcpp_lifecycle::LifecycleNode> & node, const std::string & prefix)
-  {
-    auto get = [&](const std::string & name, double def, bool & present) {
-      const std::string full = prefix + "." + name;
-      if (!node->has_parameter(full)) {
-        // Untyped, so that an absent gain stays "not set" and 100 and 100.0 both work.
-        rcl_interfaces::msg::ParameterDescriptor descriptor;
-        descriptor.dynamic_typing = true;
-        node->declare_parameter(full, rclcpp::ParameterValue(), descriptor);
-      }
-      rclcpp::Parameter p;
-      present = node->get_parameter(full, p) && p.get_type() != rclcpp::ParameterType::PARAMETER_NOT_SET;
-      if (!present) {
-        return def;
-      }
-      return p.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER ? static_cast<double>(p.as_int()) : p.as_double();
-    };
-    bool has_p, unused, has_min, has_max;
-    p_gain = get("p", 0.0, has_p);
-    if (!has_p) {
-      return false;
-    }
-    i_gain = get("i", 0.0, unused);
-    d_gain = get("d", 0.0, unused);
-    double i_clamp = get("i_clamp", 0.0, unused);
-    i_max = std::abs(i_clamp);
-    i_min = -std::abs(i_clamp);
-    // Noetic Pid::init forces the signs: i_min = -|i_clamp_min|, i_max = |i_clamp_max|.
-    double v = get("i_clamp_min", i_min, has_min);
-    if (has_min) i_min = -std::abs(v);
-    v = get("i_clamp_max", i_max, has_max);
-    if (has_max) i_max = std::abs(v);
-    reset();
-    return true;
-  }
-};
 
 /// filters::MultiChannelTransferFunctionFilter<double>: a[0] y[n] = sum b[k] x[n-k] - sum a[k] y[n-k].
 class TransferFunctionFilter

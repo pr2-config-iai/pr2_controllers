@@ -2,6 +2,24 @@
 Changelog for package robot_mechanism_controllers
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+2.0.0 (unreleased)
+------------------
+* Port to ROS 2 (Jazzy) of the parts the PR2 calibration needs (library
+  ``robot_mechanism_controllers``):
+
+  * ``robot_mechanism_controllers/JointPositionController`` as a ros2_control controller (ROS 1's
+    control law and parameters; ``~/command`` and ``~/state`` as before). The joint must be
+    calibrated (``<joint>/calibrated`` state interface): activation fails otherwise (ROS 1
+    refused to load), and an update with an uncalibrated joint sets the effort to 0 (ROS 1
+    skipped it). The previous update time starts at configure (ROS 1: at load).
+  * ``JointVelocityController`` as a class that controllers embed (not a plugin), as the
+    calibration controllers used it. ROS 1's ``init(robot, NodeHandle)`` left the previous update
+    time at 0, so the first update integrates over the time since the epoch; kept.
+  * ``Ros1Pid`` (``ros1_pid.h``): Noetic ``control_toolbox::Pid`` with antiwindup off, both
+    ``computeCommand`` overloads. Moved here from pr2_mechanism_controllers' ``ros1_compat.h``.
+
+  The other ROS 1 controllers, the message, the scripts and ``posture.py`` are not ported.
+
 1.10.18 (2021-05-08)
 --------------------
 * Fix for noetic, 2to3 -w -f print (`#401 <https://github.com/PR2/pr2_controllers/issues/401>`_)

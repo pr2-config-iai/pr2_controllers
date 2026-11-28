@@ -32,174 +32,174 @@
  *  POSSIBILITY OF SUCH DAMAGE.
  *********************************************************************/
 
+/* ROS 2 port, see joint_position_controller.h. update() is ROS 1's, with the joint read from the
+ * interfaces first and the effort written to them after.
+ */
 #include "robot_mechanism_controllers/joint_position_controller.h"
-#include "angles/angles.h"
-#include "pluginlib/class_list_macros.hpp"
 
-PLUGINLIB_EXPORT_CLASS( controller::JointPositionController, pr2_controller_interface::Controller)
+#include <angles/angles.h>
+#include <pluginlib/class_list_macros.hpp>
 
-using namespace std;
-
-namespace controller {
-
-JointPositionController::JointPositionController()
-: joint_state_(NULL), command_(0),
-  loop_count_(0),  initialized_(false), robot_(NULL), last_time_(0)
+namespace controller
 {
-}
 
-JointPositionController::~JointPositionController()
+namespace
 {
-  sub_command_.shutdown();
-}
+// State interface order (state_interface_configuration).
+constexpr size_t POSITION = 0, VELOCITY = 1, CALIBRATED = 2;
+}  // namespace
 
-bool JointPositionController::init(pr2_mechanism_model::RobotState *robot, const std::string &joint_name,
-				   const control_toolbox::Pid &pid)
+controller_interface::CallbackReturn JointPositionController::on_init()
 {
-  assert(robot);
-  robot_ = robot;
-  last_time_ = robot->getTime();
-
-  joint_state_ = robot_->getJointState(joint_name);
-  if (!joint_state_)
-  {
-    ROS_ERROR("JointPositionController could not find joint named \"%s\"\n",
-              joint_name.c_str());
-    return false;
+  try {
+    auto_declare<std::string>("joint", "");
+  } catch (const std::exception & e) {
+    RCLCPP_ERROR(get_node()->get_logger(), "Exception while declaring parameters: %s", e.what());
+    return controller_interface::CallbackReturn::ERROR;
   }
-  if (!joint_state_->calibrated_)
-  {
-    ROS_ERROR("Joint %s not calibrated for JointPositionController", joint_name.c_str());
-    return false;
-  }
-
-  pid_controller_ = pid;
-
-  return true;
+  return controller_interface::CallbackReturn::SUCCESS;
 }
 
-bool JointPositionController::init(pr2_mechanism_model::RobotState *robot, ros::NodeHandle &n)
+controller_interface::CallbackReturn JointPositionController::on_configure(const rclcpp_lifecycle::State &)
 {
-  assert(robot);
-  node_ = n;
+  auto node = get_node();
+  auto logger = node->get_logger();
 
-  std::string joint_name;
-  if (!node_.getParam("joint", joint_name)) {
-    ROS_ERROR("No joint given (namespace: %s)", node_.getNamespace().c_str());
-    return false;
+  joint_name_ = node->get_parameter("joint").as_string();
+  if (joint_name_.empty()) {
+    RCLCPP_ERROR(logger, "No joint given (namespace: %s)", node->get_fully_qualified_name());
+    return controller_interface::CallbackReturn::ERROR;
+  }
+  urdf::Model model;
+  if (!model.initString(get_robot_description())) {
+    RCLCPP_ERROR(logger, "Could not parse the robot description");
+    return controller_interface::CallbackReturn::ERROR;
+  }
+  joint_ = model.getJoint(joint_name_);
+  if (!joint_) {
+    RCLCPP_ERROR(logger, "JointPositionController could not find joint named \"%s\"", joint_name_.c_str());
+    return controller_interface::CallbackReturn::ERROR;
+  }
+  if (joint_->type == urdf::Joint::REVOLUTE && !joint_->limits) {
+    RCLCPP_ERROR(logger, "Revolute joint \"%s\" has no limits", joint_name_.c_str());
+    return controller_interface::CallbackReturn::ERROR;
+  }
+  if (!pid_controller_.init(node, "pid")) {
+    RCLCPP_ERROR(logger, "No p gain specified for pid. Namespace: %s.pid", node->get_fully_qualified_name());
+    return controller_interface::CallbackReturn::ERROR;
   }
 
-  control_toolbox::Pid pid;
-  if (!pid.init(ros::NodeHandle(node_, "pid")))
-    return false;
+  state_pub_ = node->create_publisher<State>("~/state", 1);
+  controller_state_publisher_ = std::make_unique<realtime_tools::RealtimePublisher<State>>(state_pub_);
 
-  controller_state_publisher_.reset(
-    new realtime_tools::RealtimePublisher<pr2_controllers_msgs::JointControllerState>
-    (node_, "state", 1));
+  sub_command_ = node->create_subscription<std_msgs::msg::Float64>(
+    "~/command", rclcpp::QoS(1), [this](const std_msgs::msg::Float64::SharedPtr msg) { command_ = msg->data; });
 
-  sub_command_ = node_.subscribe<std_msgs::Float64>("command", 1, &JointPositionController::setCommandCB, this);
-
-  return init(robot, joint_name, pid);
+  // ROS 1 init(robot, joint, pid): last_time_ = robot->getTime() when the controller is loaded.
+  last_time_ns_ = node->now().nanoseconds();
+  initialized_ = false;
+  loop_count_ = 0;
+  return controller_interface::CallbackReturn::SUCCESS;
 }
 
-
-void JointPositionController::setGains(const double &p, const double &i, const double &d, const double &i_max, const double &i_min)
+controller_interface::InterfaceConfiguration JointPositionController::command_interface_configuration() const
 {
-  pid_controller_.setGains(p,i,d,i_max,i_min);
+  controller_interface::InterfaceConfiguration config;
+  config.type = controller_interface::interface_configuration_type::INDIVIDUAL;
+  config.names.push_back(joint_name_ + "/effort");
+  return config;
 }
 
-void JointPositionController::getGains(double &p, double &i, double &d, double &i_max, double &i_min)
+controller_interface::InterfaceConfiguration JointPositionController::state_interface_configuration() const
 {
-  pid_controller_.getGains(p,i,d,i_max,i_min);
+  controller_interface::InterfaceConfiguration config;
+  config.type = controller_interface::interface_configuration_type::INDIVIDUAL;
+  config.names.push_back(joint_name_ + "/position");
+  config.names.push_back(joint_name_ + "/velocity");
+  config.names.push_back(joint_name_ + "/calibrated");
+  return config;
 }
 
-std::string JointPositionController::getJointName()
+controller_interface::CallbackReturn JointPositionController::on_activate(const rclcpp_lifecycle::State &)
 {
-  return joint_state_->joint_->name;
+  // A missing value (NaN) counts as not calibrated.
+  if (!(state_interfaces_[CALIBRATED].get_optional().value_or(0.0) >= 0.5)) {
+    RCLCPP_ERROR(get_node()->get_logger(), "Joint %s not calibrated for JointPositionController", joint_name_.c_str());
+    // FAILURE, not ERROR: the controller stays inactive and can be activated once calibrated.
+    return controller_interface::CallbackReturn::FAILURE;
+  }
+  // ROS 1 starting()
+  command_ = state_interfaces_[POSITION].get_optional().value_or(0.0);
+  pid_controller_.reset();
+  return controller_interface::CallbackReturn::SUCCESS;
 }
 
-// Set the joint position command
-void JointPositionController::setCommand(double cmd)
+controller_interface::CallbackReturn JointPositionController::on_deactivate(const rclcpp_lifecycle::State &)
 {
-  command_ = cmd;
+  (void)command_interfaces_[0].set_value(0.0);
+  return controller_interface::CallbackReturn::SUCCESS;
 }
 
-// Return the current position command
-void JointPositionController::getCommand(double & cmd)
+void JointPositionController::getGains(double & p, double & i, double & d, double & i_max, double & i_min) const
 {
-  cmd = command_;
+  p = pid_controller_.p_gain;
+  i = pid_controller_.i_gain;
+  d = pid_controller_.d_gain;
+  i_max = pid_controller_.i_max;
+  i_min = pid_controller_.i_min;
 }
 
-void JointPositionController::update()
+controller_interface::return_type JointPositionController::update(const rclcpp::Time & time, const rclcpp::Duration &)
 {
-  if (!joint_state_->calibrated_)
-    return;
+  if (!(state_interfaces_[CALIBRATED].get_optional().value_or(0.0) >= 0.5)) {
+    (void)command_interfaces_[0].set_value(0.0);
+    return controller_interface::return_type::OK;
+  }
+  const double position = state_interfaces_[POSITION].get_optional().value_or(0.0);
+  const double velocity = state_interfaces_[VELOCITY].get_optional().value_or(0.0);
 
-  assert(robot_ != NULL);
   double error(0);
-  ros::Time time = robot_->getTime();
-  assert(joint_state_->joint_);
-  dt_= time - last_time_;
+  dt_ = static_cast<double>(time.nanoseconds() - last_time_ns_) * 1e-9;
 
-  if (!initialized_)
-  {
+  if (!initialized_) {
     initialized_ = true;
-    command_ = joint_state_->position_;
+    command_ = position;
+  }
+  const double command = command_;
+
+  if (joint_->type == urdf::Joint::REVOLUTE) {
+    angles::shortest_angular_distance_with_limits(position, command, joint_->limits->lower, joint_->limits->upper,
+                                                  error);
+  } else if (joint_->type == urdf::Joint::CONTINUOUS) {
+    error = angles::shortest_angular_distance(position, command);
+  } else {  // prismatic
+    error = command - position;
   }
 
-  if(joint_state_->joint_->type == urdf::Joint::REVOLUTE)
-  {
-    angles::shortest_angular_distance_with_limits(
-          joint_state_->position_,
-          command_,
-          joint_state_->joint_->limits->lower,
-          joint_state_->joint_->limits->upper,
-          error);
+  double commanded_effort = pid_controller_.computeCommand(error, 0.0 - velocity, dt_);  // assuming desired velocity is 0
+  (void)command_interfaces_[0].set_value(commanded_effort);
 
-  }
-  else if(joint_state_->joint_->type == urdf::Joint::CONTINUOUS)
-  {
-    error = angles::shortest_angular_distance(joint_state_->position_,
-          command_);
-  }
-  else //prismatic
-  {
-    error = command_ - joint_state_->position_;
-  }
-
-  double commanded_effort = pid_controller_.computeCommand(error, 
-        0.0 - joint_state_->velocity_, dt_); // assuming desired velocity is 0
-  joint_state_->commanded_effort_ = commanded_effort;
-
-  if(loop_count_ % 10 == 0)
-  {
-    if(controller_state_publisher_ && controller_state_publisher_->trylock())
-    {
-      controller_state_publisher_->msg_.header.stamp = time;
-      controller_state_publisher_->msg_.set_point = command_;
-      controller_state_publisher_->msg_.process_value = joint_state_->position_;
-      controller_state_publisher_->msg_.process_value_dot = joint_state_->velocity_;
-      controller_state_publisher_->msg_.error = error;
-      controller_state_publisher_->msg_.time_step = dt_.toSec();
-      controller_state_publisher_->msg_.command = commanded_effort;
-
+  if (loop_count_ % 10 == 0) {
+    if (controller_state_publisher_ && controller_state_publisher_->trylock()) {
+      auto & m = controller_state_publisher_->msg_;
+      m.header.stamp = time;
+      m.set_point = command;
+      m.process_value = position;
+      m.process_value_dot = velocity;
+      m.error = error;
+      m.time_step = dt_;
+      m.command = commanded_effort;
       double dummy;
-      getGains(controller_state_publisher_->msg_.p,
-               controller_state_publisher_->msg_.i,
-               controller_state_publisher_->msg_.d,
-               controller_state_publisher_->msg_.i_clamp,
-               dummy);
+      getGains(m.p, m.i, m.d, m.i_clamp, dummy);
       controller_state_publisher_->unlockAndPublish();
     }
   }
   loop_count_++;
 
-  last_time_ = time;
+  last_time_ns_ = time.nanoseconds();
+  return controller_interface::return_type::OK;
 }
 
-void JointPositionController::setCommandCB(const std_msgs::Float64ConstPtr& msg)
-{
-  command_ = msg->data;
-}
+}  // namespace controller
 
-}
+PLUGINLIB_EXPORT_CLASS(controller::JointPositionController, controller_interface::ControllerInterface)

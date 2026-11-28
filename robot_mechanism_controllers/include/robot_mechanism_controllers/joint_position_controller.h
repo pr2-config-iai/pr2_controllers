@@ -32,103 +32,99 @@
  *  POSSIBILITY OF SUCH DAMAGE.
  *********************************************************************/
 
-#ifndef JOINT_POSITION_CONTROLLER_H
-#define JOINT_POSITION_CONTROLLER_H
+/* ROS 2 port of JointPositionController as a ros2_control controller (calibrate_pr2.py holds
+ * joints with it while it calibrates others). The control law is ROS 1's: the position error
+ * (shortest angle within the limits for a revolute joint, shortest angle for a continuous one,
+ * difference for a prismatic one) through Noetic control_toolbox::Pid (Ros1Pid) with the
+ * derivative error 0 - velocity (desired velocity 0). Changes:
+ *  - the joint is read from and written to ros2_control interfaces (position, velocity and
+ *    calibrated state, effort command) instead of a pr2_mechanism_model JointState;
+ *  - the joint must be calibrated: <joint>/calibrated (exported by pr2_ros2_control) is checked on
+ *    activation, which fails if it is not 1 (ROS 1 refused to load), and in every update (ROS 1
+ *    skipped the update, which left the effort its controller manager had zeroed; here it is set
+ *    to 0);
+ *  - the command is kept in an atomic (ROS 1 wrote the member from the subscriber thread);
+ *  - the "previous update" time starts when the controller is configured (ROS 1: loaded);
+ *  - on deactivation the effort is set to 0.
+ */
+#ifndef ROBOT_MECHANISM_CONTROLLERS__JOINT_POSITION_CONTROLLER_H
+#define ROBOT_MECHANISM_CONTROLLERS__JOINT_POSITION_CONTROLLER_H
 
 /**
-   @class pr2_controller_interface::JointPositionController
+   @class controller::JointPositionController
    @brief Joint Position Controller
 
-   This class controls positon using a pid loop.
+   This class closes the loop around positon using
+   a pid loop.
 
    @section ROS ROS interface
 
-   @param type Must be "JointPositionController"
    @param joint Name of the joint to control.
-   @param pid Contains the gains for the PID loop around position.  See: control_toolbox::Pid
+   @param pid Contains the gains for the PID loop around position (pid.p, pid.i, pid.d,
+   pid.i_clamp, pid.i_clamp_min, pid.i_clamp_max), as ROS 1 control_toolbox::Pid.
 
    Subscribes to:
 
-   - @b command (std_msgs::Float64) : The joint position to achieve.
+   - @b ~/command (std_msgs/Float64) : The joint position to achieve.
 
    Publishes:
 
-   - @b state (robot_mechanism_controllers::JointControllerState) :
+   - @b ~/state (pr2_controllers_msgs/JointControllerState) :
      Current state of the controller, including pid error and gains.
-
 */
 
-#include <ros/node_handle.h>
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <string>
 
-#include <pr2_controller_interface/controller.h>
-#include <control_toolbox/pid.h>
-#include "control_toolbox/pid_gains_setter.h"
-#include <boost/scoped_ptr.hpp>
-#include <realtime_tools/realtime_publisher.h>
-#include <std_msgs/Float64.h>
-#include <pr2_controllers_msgs/JointControllerState.h>
+#include <controller_interface/controller_interface.hpp>
+#include <pr2_controllers_msgs/msg/joint_controller_state.hpp>
+#include <rclcpp/subscription.hpp>
+#include <realtime_tools/realtime_publisher.hpp>
+#include <std_msgs/msg/float64.hpp>
+#include <urdf/model.h>
+
+#include "robot_mechanism_controllers/ros1_pid.h"
 
 namespace controller
 {
 
-class JointPositionController : public pr2_controller_interface::Controller
+class JointPositionController : public controller_interface::ControllerInterface
 {
 public:
+  controller_interface::CallbackReturn on_init() override;
+  controller_interface::CallbackReturn on_configure(const rclcpp_lifecycle::State & previous_state) override;
+  controller_interface::CallbackReturn on_activate(const rclcpp_lifecycle::State & previous_state) override;
+  controller_interface::CallbackReturn on_deactivate(const rclcpp_lifecycle::State & previous_state) override;
+  controller_interface::InterfaceConfiguration command_interface_configuration() const override;
+  controller_interface::InterfaceConfiguration state_interface_configuration() const override;
+  controller_interface::return_type update(const rclcpp::Time & time, const rclcpp::Duration & period) override;
 
-  JointPositionController();
-  ~JointPositionController();
+  /// Give set position of the joint for next update: revolute (angle) and prismatic (position).
+  void setCommand(double cmd) { command_ = cmd; }
+  /// Get latest position command to the joint: revolute (angle) and prismatic (position).
+  void getCommand(double & cmd) const { cmd = command_; }
 
-  bool init(pr2_mechanism_model::RobotState *robot, const std::string &joint_name,const control_toolbox::Pid &pid);
-  bool init(pr2_mechanism_model::RobotState *robot, ros::NodeHandle &n);
-
-  /*!
-   * \brief Give set position of the joint for next update: revolute (angle) and prismatic (position)
-   *
-   * \param command
-   */
-  void setCommand(double cmd);
-
-  /*!
-   * \brief Get latest position command to the joint: revolute (angle) and prismatic (position).
-   */
-   void getCommand(double & cmd);
-
-  virtual void starting() {
-    command_ = joint_state_->position_;
-    pid_controller_.reset();
-  }
-
-  /*!
-   * \brief Issues commands to the joint. Should be called at regular intervals
-   */
-  virtual void update();
-
-  void getGains(double &p, double &i, double &d, double &i_max, double &i_min);
-  void setGains(const double &p, const double &i, const double &d, const double &i_max, const double &i_min);
-
-  std::string getJointName();
-  pr2_mechanism_model::JointState *joint_state_;        /**< Joint we're controlling. */
-  ros::Duration dt_;
-  double command_;                            /**< Last commanded position. */
+  void getGains(double & p, double & i, double & d, double & i_max, double & i_min) const;
 
 private:
-  int loop_count_;
-  bool initialized_;
-  pr2_mechanism_model::RobotState *robot_;              /**< Pointer to robot structure. */
-  control_toolbox::Pid pid_controller_;       /**< Internal PID controller. */
-  ros::Time last_time_;                          /**< Last time stamp of update. */
+  using State = pr2_controllers_msgs::msg::JointControllerState;
 
+  std::string joint_name_;
+  urdf::JointConstSharedPtr joint_;
+  int loop_count_ = 0;
+  bool initialized_ = false;  ///< Whether the first update has set the command to the position.
+  std::atomic<double> command_{0.0};  ///< Last commanded position.
+  Ros1Pid pid_controller_;  ///< Internal PID controller.
+  int64_t last_time_ns_ = 0;
+  double dt_ = 0.0;
 
-  ros::NodeHandle node_;
-
-  boost::scoped_ptr<
-    realtime_tools::RealtimePublisher<
-      pr2_controllers_msgs::JointControllerState> > controller_state_publisher_ ;
-
-  ros::Subscriber sub_command_;
-  void setCommandCB(const std_msgs::Float64ConstPtr& msg);
+  rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr sub_command_;
+  rclcpp::Publisher<State>::SharedPtr state_pub_;
+  std::unique_ptr<realtime_tools::RealtimePublisher<State>> controller_state_publisher_;
 };
 
-} // namespace
+}  // namespace controller
 
-#endif
+#endif  // ROBOT_MECHANISM_CONTROLLERS__JOINT_POSITION_CONTROLLER_H

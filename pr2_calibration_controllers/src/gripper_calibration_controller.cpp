@@ -32,231 +32,217 @@
  *  POSSIBILITY OF SUCH DAMAGE.
  *********************************************************************/
 
+/* ROS 2 port, see gripper_calibration_controller.h. update() is ROS 1's. */
 #include "pr2_calibration_controllers/gripper_calibration_controller.h"
-#include "ros/time.h"
-#include "pluginlib/class_list_macros.hpp"
 
-using namespace std;
-using namespace controller;
+#include <cmath>
 
-PLUGINLIB_EXPORT_CLASS(controller::GripperCalibrationController, pr2_controller_interface::Controller)
+#include <pluginlib/class_list_macros.hpp>
+#include <urdf/model.h>
 
 namespace controller
 {
 
-GripperCalibrationController::GripperCalibrationController()
-  : last_publish_time_(0), joint_(NULL)
+namespace
 {
+constexpr size_t CMD_EFFORT = 0, CMD_CALIBRATED = 1, CMD_ZERO_OFFSET = 2;
+constexpr size_t VELOCITY = 0, ACTUATOR_POSITION = 1;
+}  // namespace
+
+controller_interface::CallbackReturn GripperCalibrationController::on_init()
+{
+  try {
+    auto_declare<std::string>("joint", "");
+    auto_declare<std::string>("actuator", "");
+    auto_declare<std::vector<std::string>>("other_joints", {});
+    auto_declare<double>("stopped_velocity_tolerance", 0.0001);
+  } catch (const std::exception & e) {
+    RCLCPP_ERROR(get_node()->get_logger(), "Exception while declaring parameters: %s", e.what());
+    return controller_interface::CallbackReturn::ERROR;
+  }
+  return controller_interface::CallbackReturn::SUCCESS;
 }
 
-GripperCalibrationController::~GripperCalibrationController()
+controller_interface::CallbackReturn GripperCalibrationController::on_configure(const rclcpp_lifecycle::State &)
 {
-}
+  auto node = get_node();
+  auto logger = node->get_logger();
+  const char * ns = node->get_fully_qualified_name();
+  const std::string & description = get_robot_description();
+  urdf::Model model;
+  if (!model.initString(description)) {
+    RCLCPP_ERROR(logger, "Could not parse the robot description (namespace: %s)", ns);
+    return controller_interface::CallbackReturn::ERROR;
+  }
 
-bool GripperCalibrationController::init(pr2_mechanism_model::RobotState *robot,
-                                        ros::NodeHandle &n)
-{
-  assert(robot);
-  robot_ = robot;
-  node_ = n;
-
-  node_.param("stopped_velocity_tolerance", stopped_velocity_tolerance_, 0.0001);
-
-  XmlRpc::XmlRpcValue other_joint_names;
-  if (node_.getParam("other_joints", other_joint_names))
-  {
-    if (other_joint_names.getType() != XmlRpc::XmlRpcValue::TypeArray)
-    {
-      ROS_ERROR("\"other_joints\" was not an array (namespace: %s)", node_.getNamespace().c_str());
-      return false;
-    }
-    else
-    {
-      for (int i = 0; i < other_joint_names.size(); ++i)
-      {
-        pr2_mechanism_model::JointState *j;
-        std::string name = (std::string)other_joint_names[i];
-        if ((j = robot->getJointState(name))){
-          other_joints_.push_back(j);
-        }
-        else {
-          ROS_ERROR("Could not find joint \"%s\" (namespace: %s)",
-                    name.c_str(), node_.getNamespace().c_str());
-          return false;
-        }
-      }
+  stopped_velocity_tolerance_ = node->get_parameter("stopped_velocity_tolerance").as_double();
+  other_joints_ = node->get_parameter("other_joints").as_string_array();
+  for (const auto & name : other_joints_) {
+    if (!model.getJoint(name)) {
+      RCLCPP_ERROR(logger, "Could not find joint \"%s\" (namespace: %s)", name.c_str(), ns);
+      return controller_interface::CallbackReturn::ERROR;
     }
   }
 
-  if (!node_.getParam("velocity", search_velocity_))
-  {
-    ROS_ERROR("No velocity given (namespace: %s)", node_.getNamespace().c_str());
-    return false;
+  if (!node->has_parameter("velocity")) {
+    node->declare_parameter("velocity", rclcpp::ParameterValue(),
+                            rcl_interfaces::msg::ParameterDescriptor().set__dynamic_typing(true));
+  }
+  rclcpp::Parameter velocity;
+  if (!node->get_parameter("velocity", velocity) || velocity.get_type() == rclcpp::ParameterType::PARAMETER_NOT_SET) {
+    RCLCPP_ERROR(logger, "No velocity given (namespace: %s)", ns);
+    return controller_interface::CallbackReturn::ERROR;
+  }
+  search_velocity_ = velocity.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER ? velocity.as_int() : velocity.as_double();
+
+  joint_name_ = node->get_parameter("joint").as_string();
+  if (joint_name_.empty()) {
+    RCLCPP_ERROR(logger, "No joint given (namespace: %s)", ns);
+    return controller_interface::CallbackReturn::ERROR;
+  }
+  if (!model.getJoint(joint_name_)) {
+    RCLCPP_ERROR(logger, "Could not find joint \"%s\" (namespace: %s)", joint_name_.c_str(), ns);
+    return controller_interface::CallbackReturn::ERROR;
   }
 
-  std::string joint_name;
-  if (!node_.getParam("joint", joint_name))
-  {
-    ROS_ERROR("No joint given (namespace: %s)", node_.getNamespace().c_str());
-    return false;
+  actuator_name_ = node->get_parameter("actuator").as_string();
+  if (actuator_name_.empty()) {
+    RCLCPP_ERROR(logger, "No actuator given (namespace: %s)", ns);
+    return controller_interface::CallbackReturn::ERROR;
   }
-  if (!(joint_ = robot->getJointState(joint_name)))
-  {
-    ROS_ERROR("Could not find joint \"%s\" (namespace: %s)",
-              joint_name.c_str(), node_.getNamespace().c_str());
-    return false;
+  if (!calibration::hasActuator(description, actuator_name_)) {
+    RCLCPP_ERROR(logger, "Could not find actuator \"%s\" (namespace: %s)", actuator_name_.c_str(), ns);
+    return controller_interface::CallbackReturn::ERROR;
   }
-
-  std::string actuator_name;
-  if (!node_.getParam("actuator", actuator_name))
-  {
-    ROS_ERROR("No actuator given (namespace: %s)", node_.getNamespace().c_str());
-    return false;
-  }
-  if (!(actuator_ = robot->model_->getActuator(actuator_name)))
-  {
-    ROS_ERROR("Could not find actuator \"%s\" (namespace: %s)",
-              actuator_name.c_str(), node_.getNamespace().c_str());
-    return false;
-  }
-
-  bool force_calibration = false;
-  node_.getParam("force_calibration", force_calibration);
 
   state_ = INITIALIZED;
-  joint_->calibrated_ = false;
-  if (actuator_->state_.zero_offset_ != 0){
-    if (force_calibration)
-    {
-      ROS_INFO("Joint %s will be recalibrated, but was already calibrated at offset %f", 
-               joint_name.c_str(), actuator_->state_.zero_offset_);
-    }
-    else 
-    {
-      ROS_INFO("Joint %s is already calibrated at offset %f", joint_name.c_str(), actuator_->state_.zero_offset_);
-      joint_->calibrated_ = true;
-      for (size_t i = 0; i < other_joints_.size(); ++i)
-        other_joints_[i]->calibrated_ = true;
-      state_ = CALIBRATED;
-    }
-  }
-  else{
-    ROS_INFO("Joint %s is not yet calibrated", joint_name.c_str());
-  }
+  calibrated_ = false;
 
-  if (!vc_.init(robot, node_))
-    return false;
+  if (!vc_.init(node, "pid")) {
+    RCLCPP_ERROR(logger, "No p gain specified for pid. Namespace: %s.pid", ns);
+    return controller_interface::CallbackReturn::ERROR;
+  }
 
   // advertise service to check calibration
-  is_calibrated_srv_ = node_.advertiseService("is_calibrated", &GripperCalibrationController::isCalibrated, this);
+  is_calibrated_srv_ = node->create_service<QueryCalibrationState>(
+    "~/is_calibrated", [this](const std::shared_ptr<QueryCalibrationState::Request>,
+                              std::shared_ptr<QueryCalibrationState::Response> resp) {
+      RCLCPP_DEBUG(get_node()->get_logger(), "Is calibrated service %d", state_ == CALIBRATED);
+      resp->is_calibrated = (state_ == CALIBRATED);
+    });
 
   // "Calibrated" topic
-  pub_calibrated_.reset(new realtime_tools::RealtimePublisher<std_msgs::Empty>(node_, "calibrated", 1));
-
-  return true;
+  pub_calibrated_.init(node);
+  return controller_interface::CallbackReturn::SUCCESS;
 }
 
-
-void GripperCalibrationController::starting()
+controller_interface::InterfaceConfiguration GripperCalibrationController::command_interface_configuration() const
 {
+  return {controller_interface::interface_configuration_type::INDIVIDUAL,
+          {joint_name_ + "/effort", joint_name_ + "/calibrated", actuator_name_ + "/zero_offset"}};
+}
+
+controller_interface::InterfaceConfiguration GripperCalibrationController::state_interface_configuration() const
+{
+  return {controller_interface::interface_configuration_type::INDIVIDUAL,
+          {joint_name_ + "/velocity", actuator_name_ + "/actuator_position"}};
+}
+
+controller_interface::CallbackReturn GripperCalibrationController::on_activate(const rclcpp_lifecycle::State &)
+{
+  // ROS 1 starting()
   state_ = INITIALIZED;
-  actuator_->state_.zero_offset_ = 0.0;
-  joint_->calibrated_ = false;
+  zero_offset_ = 0.0;
+  calibrated_ = false;
+  (void)command_interfaces_[CMD_EFFORT].set_value(0.0);
+  (void)command_interfaces_[CMD_CALIBRATED].set_value(0.0);
+  (void)command_interfaces_[CMD_ZERO_OFFSET].set_value(zero_offset_);
+  return controller_interface::CallbackReturn::SUCCESS;
 }
 
-
-bool GripperCalibrationController::isCalibrated(pr2_controllers_msgs::QueryCalibrationState::Request& req,
-						pr2_controllers_msgs::QueryCalibrationState::Response& resp)
+controller_interface::CallbackReturn GripperCalibrationController::on_deactivate(const rclcpp_lifecycle::State &)
 {
-  resp.is_calibrated = (state_ == CALIBRATED);
-  return true;
+  (void)command_interfaces_[CMD_EFFORT].set_value(0.0);
+  return controller_interface::CallbackReturn::SUCCESS;
 }
 
-
-void GripperCalibrationController::update()
+controller_interface::return_type GripperCalibrationController::update(const rclcpp::Time & time, const rclcpp::Duration &)
 {
-  assert(joint_);
-  assert(actuator_);
+  const double velocity = calibration::value(state_interfaces_[VELOCITY]);
+  double effort = 0.0;
+  bool update_vc = true;
 
-  switch (state_)
-  {
-  case INITIALIZED:
-    state_ = BEGINNING;
-    return;
-  case BEGINNING:
-    count_ = 0;
-    stop_count_ = 0;
-    joint_->calibrated_ = false;
-    actuator_->state_.zero_offset_ = 0.0;
-
-    vc_.setCommand(search_velocity_);
-
-    state_ = STARTING;
-    break;
-  case STARTING:
-    // Makes sure we start moving for a bit before checking if we've stopped.
-    if (++count_ > 100)
-    {
+  switch (state_) {
+    case INITIALIZED:
+      state_ = BEGINNING;
+      update_vc = false;  // ROS 1 returned here, before the velocity controller's update
+      break;
+    case BEGINNING:
       count_ = 0;
       stop_count_ = 0;
-      state_ = CLOSING;
-    }
-    break;
-  case CLOSING:
-    // Makes sure the gripper is stopped for a while before cal
-    if (fabs(joint_->velocity_) < this->stopped_velocity_tolerance_)
-      stop_count_++;
-    else
-      stop_count_ = 0;
-
-    if (stop_count_ > 100)
-    {
-      state_ = BACK_OFF;
-      stop_count_ = 0;
-      vc_.setCommand(-1 * search_velocity_);
-    }
-    break;
-  case BACK_OFF: // Back off so we can reset from a known good position
-    if (++stop_count_ > 1000)
-    {
-      state_ = CLOSING_SLOWLY;
-      count_ = 0;
-      stop_count_ = 0;
-      vc_.setCommand(1.0 * search_velocity_);
-    }
-
-    break;
-  case CLOSING_SLOWLY: // Close slowly to avoid windup
-    // Makes sure the gripper is stopped for a while before cal
-    if (fabs(joint_->velocity_) < this->stopped_velocity_tolerance_)
-      stop_count_++;
-    else
-      stop_count_ = 0;
-
-    if (stop_count_ > 500)
-    {
-      state_ = CALIBRATED;
-      actuator_->state_.zero_offset_ = actuator_->state_.position_;
-      joint_->calibrated_ = true;
-      for (size_t i = 0; i < other_joints_.size(); ++i)
-        other_joints_[i]->calibrated_ = true;
-      vc_.setCommand(0);
-    }
-
-    break;
-  case CALIBRATED:
-    if (pub_calibrated_) {
-      if (last_publish_time_ + ros::Duration(0.5) < robot_->getTime()) {
-	if (pub_calibrated_->trylock()) {
-	  last_publish_time_ = robot_->getTime();
-	  pub_calibrated_->unlockAndPublish();
-	}
+      calibrated_ = false;
+      zero_offset_ = 0.0;
+      vc_.setCommand(search_velocity_);
+      state_ = STARTING;
+      break;
+    case STARTING:
+      // Makes sure we start moving for a bit before checking if we've stopped.
+      if (++count_ > 100) {
+        count_ = 0;
+        stop_count_ = 0;
+        state_ = CLOSING;
       }
-    }
-    break;
+      break;
+    case CLOSING:
+      // Makes sure the gripper is stopped for a while before cal
+      if (std::fabs(velocity) < this->stopped_velocity_tolerance_)
+        stop_count_++;
+      else
+        stop_count_ = 0;
+
+      if (stop_count_ > 100) {
+        state_ = BACK_OFF;
+        stop_count_ = 0;
+        vc_.setCommand(-1 * search_velocity_);
+      }
+      break;
+    case BACK_OFF:  // Back off so we can reset from a known good position
+      if (++stop_count_ > 1000) {
+        state_ = CLOSING_SLOWLY;
+        count_ = 0;
+        stop_count_ = 0;
+        vc_.setCommand(1.0 * search_velocity_);
+      }
+      break;
+    case CLOSING_SLOWLY:  // Close slowly to avoid windup
+      // Makes sure the gripper is stopped for a while before cal
+      if (std::fabs(velocity) < this->stopped_velocity_tolerance_)
+        stop_count_++;
+      else
+        stop_count_ = 0;
+
+      if (stop_count_ > 500) {
+        state_ = CALIBRATED;
+        zero_offset_ = calibration::value(state_interfaces_[ACTUATOR_POSITION]);
+        calibrated_ = true;  // and the other joints: the hardware sets the whole transmission
+        vc_.setCommand(0);
+      }
+      break;
+    case CALIBRATED:
+      pub_calibrated_.publish(time);
+      break;
   }
-  if (state_ != CALIBRATED)
-    vc_.update();
-}
+
+  if (update_vc && state_ != CALIBRATED) {
+    effort = vc_.update(time, velocity);
+  }
+
+  (void)command_interfaces_[CMD_EFFORT].set_value(effort);
+  (void)command_interfaces_[CMD_CALIBRATED].set_value(calibrated_ ? 1.0 : 0.0);
+  (void)command_interfaces_[CMD_ZERO_OFFSET].set_value(zero_offset_);
+  return controller_interface::return_type::OK;
 }
 
+}  // namespace controller
+
+PLUGINLIB_EXPORT_CLASS(controller::GripperCalibrationController, controller_interface::ControllerInterface)

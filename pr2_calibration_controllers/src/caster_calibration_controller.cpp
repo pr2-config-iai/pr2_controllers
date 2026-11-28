@@ -1,318 +1,332 @@
-/*
- * Copyright (c) 2008, Willow Garage, Inc.
- * All rights reserved.
+/*********************************************************************
+ * Software License Agreement (BSD License)
  *
- * Redistribution and use in source and binary forms, with or without
- * modification, are permitted provided that the following conditions are met:
+ *  Copyright (c) 2008, Willow Garage, Inc.
+ *  All rights reserved.
  *
- *     * Redistributions of source code must retain the above copyright
- *       notice, this list of conditions and the following disclaimer.
- *     * Redistributions in binary form must reproduce the above copyright
- *       notice, this list of conditions and the following disclaimer in the
- *       documentation and/or other materials provided with the distribution.
- *     * Neither the name of the Willow Garage, Inc. nor the names of its
- *       contributors may be used to endorse or promote products derived from
- *       this software without specific prior written permission.
+ *  Redistribution and use in source and binary forms, with or without
+ *  modification, are permitted provided that the following conditions
+ *  are met:
  *
- * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
- * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
- * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
- * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
- * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
- * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
- * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
- * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
- * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
- * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
- * POSSIBILITY OF SUCH DAMAGE.
- */
+ *   * Redistributions of source code must retain the above copyright
+ *     notice, this list of conditions and the following disclaimer.
+ *   * Redistributions in binary form must reproduce the above
+ *     copyright notice, this list of conditions and the following
+ *     disclaimer in the documentation and/or other materials provided
+ *     with the distribution.
+ *   * Neither the name of the Willow Garage nor the names of its
+ *     contributors may be used to endorse or promote products derived
+ *     from this software without specific prior written permission.
+ *
+ *  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ *  "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ *  LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
+ *  FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
+ *  COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
+ *  INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
+ *  BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ *  LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ *  CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ *  LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
+ *  ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ *  POSSIBILITY OF SUCH DAMAGE.
+ *********************************************************************/
 
-/*
- * Author: Stuart Glaser
- */
-
+/* ROS 2 port, see caster_calibration_controller.h. update() is ROS 1's. */
 #include "pr2_calibration_controllers/caster_calibration_controller.h"
-#include "pluginlib/class_list_macros.hpp"
 
-PLUGINLIB_EXPORT_CLASS(controller::CasterCalibrationController, pr2_controller_interface::Controller)
+#include <pluginlib/class_list_macros.hpp>
+#include <urdf/model.h>
 
-namespace controller {
-
-CasterCalibrationController::CasterCalibrationController()
-: robot_(NULL),
-  joint_(NULL), wheel_l_joint_(NULL), wheel_r_joint_(NULL), last_publish_time_(0)
+namespace controller
 {
+
+// pr2_mechanism_controllers/src/caster_controller.cpp
+const double CasterController::WHEEL_RADIUS = 0.079;
+const double CasterController::WHEEL_OFFSET = 0.049;
+
+bool CasterController::init(const std::shared_ptr<rclcpp_lifecycle::LifecycleNode> & node)
+{
+  return caster_vel_.init(node, "caster_pid") && wheel_l_vel_.init(node, "wheel_pid") && wheel_r_vel_.init(node, "wheel_pid");
 }
 
-CasterCalibrationController::~CasterCalibrationController()
+void CasterController::update(const rclcpp::Time & time, double caster_velocity, double wheel_l_velocity,
+                              double wheel_r_velocity, double & caster_effort, double & wheel_l_effort,
+                              double & wheel_r_effort)
 {
-  for (size_t i = 0; i < fake_as.size(); ++i)
-    delete fake_as[i];
-  for (size_t i = 0; i < fake_js.size(); ++i)
-    delete fake_js[i];
+  caster_vel_.setCommand(steer_velocity_);
+
+  double wd = drive_velocity_ / WHEEL_RADIUS;  // Angular velocity due to driving
+  double ws = (WHEEL_OFFSET / WHEEL_RADIUS) * steer_velocity_;  // Angular velocity due to steering
+  wheel_r_vel_.setCommand(wd + ws);
+  wheel_l_vel_.setCommand(wd - ws);
+
+  caster_effort = caster_vel_.update(time, caster_velocity);
+  wheel_l_effort = wheel_l_vel_.update(time, wheel_l_velocity);
+  wheel_r_effort = wheel_r_vel_.update(time, wheel_r_velocity);
 }
 
-bool CasterCalibrationController::init(pr2_mechanism_model::RobotState *robot, ros::NodeHandle &n)
+namespace
 {
-  node_ = n;
-  robot_ = robot;
+constexpr size_t CMD_CASTER_EFFORT = 0, CMD_WHEEL_L_EFFORT = 1, CMD_WHEEL_R_EFFORT = 2, CMD_CASTER_CALIBRATED = 3,
+                 CMD_WHEEL_L_CALIBRATED = 4, CMD_WHEEL_R_CALIBRATED = 5, CMD_ZERO_OFFSET = 6;
+constexpr size_t POSITION = 0, VELOCITY = 1, WHEEL_L_VELOCITY = 2, WHEEL_R_VELOCITY = 3, CALIBRATION_READING = 4,
+                 RISING_EDGE = 5, FALLING_EDGE = 6;
+}  // namespace
+
+controller_interface::CallbackReturn CasterCalibrationController::on_init()
+{
+  try {
+    for (const char * name : {"joints.caster", "joints.wheel_l", "joints.wheel_r", "actuator", "transmission"}) {
+      auto_declare<std::string>(name, "");
+    }
+  } catch (const std::exception & e) {
+    RCLCPP_ERROR(get_node()->get_logger(), "Exception while declaring parameters: %s", e.what());
+    return controller_interface::CallbackReturn::ERROR;
+  }
+  return controller_interface::CallbackReturn::SUCCESS;
+}
+
+controller_interface::CallbackReturn CasterCalibrationController::on_configure(const rclcpp_lifecycle::State &)
+{
+  auto node = get_node();
+  auto logger = node->get_logger();
+  const char * ns = node->get_fully_qualified_name();
+  const std::string & description = get_robot_description();
+  urdf::Model model;
+  if (!model.initString(description)) {
+    RCLCPP_ERROR(logger, "Could not parse the robot description (namespace: %s)", ns);
+    return controller_interface::CallbackReturn::ERROR;
+  }
 
   // Joints
+  joint_name_ = node->get_parameter("joints.caster").as_string();
+  if (joint_name_.empty()) {
+    RCLCPP_ERROR(logger, "No joint given (namespace: %s)", ns);
+    return controller_interface::CallbackReturn::ERROR;
+  }
+  auto joint = model.getJoint(joint_name_);
+  if (!joint) {
+    RCLCPP_ERROR(logger, "Could not find joint \"%s\" (namespace: %s)", joint_name_.c_str(), ns);
+    return controller_interface::CallbackReturn::ERROR;
+  }
+  if (!joint->calibration) {
+    RCLCPP_ERROR(logger, "Joint \"%s\" has no calibration reference position specified (namespace: %s)",
+                 joint_name_.c_str(), ns);
+    return controller_interface::CallbackReturn::ERROR;
+  }
 
-  std::string joint_name;
-  if (!node_.getParam("joints/caster", joint_name))
-  {
-    ROS_ERROR("No joint given (namespace: %s)", node_.getNamespace().c_str());
-    return false;
+  if (!node->has_parameter("velocity")) {
+    node->declare_parameter("velocity", rclcpp::ParameterValue(),
+                            rcl_interfaces::msg::ParameterDescriptor().set__dynamic_typing(true));
   }
-  if (!(joint_ = robot->getJointState(joint_name)))
-  {
-    ROS_ERROR("Could not find joint %s (namespace: %s)",
-              joint_name.c_str(), node_.getNamespace().c_str());
-    return false;
+  rclcpp::Parameter velocity;
+  if (!node->get_parameter("velocity", velocity) || velocity.get_type() == rclcpp::ParameterType::PARAMETER_NOT_SET) {
+    RCLCPP_ERROR(logger, "No velocity given (namespace: %s)", ns);
+    return controller_interface::CallbackReturn::ERROR;
   }
-  if (!joint_->joint_->calibration)
-  {
-    ROS_ERROR("No calibration reference position specified for joint %s (namespace: %s)",
-              joint_name.c_str(), node_.getNamespace().c_str());
-    return false;
-  }
-  if (!node_.getParam("velocity", search_velocity_))
-  {
-    ROS_ERROR("No velocity given (namespace: %s)", node_.getNamespace().c_str());
-    return false;
-  }
+  search_velocity_ = velocity.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER ? velocity.as_int() : velocity.as_double();
 
   // check if calibration fields are supported by this controller
-  if (!joint_->joint_->calibration->falling && !joint_->joint_->calibration->rising){
-    ROS_ERROR("No rising or falling edge is specified for calibration of joint %s. Note that the reference_position is not used any more", joint_name.c_str());
-    return false;
+  if (!joint->calibration->falling && !joint->calibration->rising) {
+    RCLCPP_ERROR(logger, "No rising or falling edge is specified for calibration of joint %s. Note that the reference_position is not used any more", joint_name_.c_str());
+    return controller_interface::CallbackReturn::ERROR;
   }
-  if (joint_->joint_->calibration->falling && joint_->joint_->calibration->rising && joint_->joint_->type != urdf::Joint::CONTINUOUS){
-    ROS_ERROR("Both rising and falling edge are specified for non-continuous joint %s. This is not supported.", joint_name.c_str());
-    return false;
+  if (joint->calibration->falling && joint->calibration->rising && joint->type != urdf::Joint::CONTINUOUS) {
+    RCLCPP_ERROR(logger, "Both rising and falling edge are specified for non-continuous joint %s. This is not supported.", joint_name_.c_str());
+    return controller_interface::CallbackReturn::ERROR;
   }
-  if (search_velocity_ < 0){
+  if (search_velocity_ < 0) {
     search_velocity_ *= -1;
-    ROS_WARN("Negative search velocity is not supported for joint %s. Making the search velocity positve.", joint_name.c_str());
+    RCLCPP_WARN(logger, "Negative search velocity is not supported for joint %s. Making the search velocity positve.", joint_name_.c_str());
   }
 
   // finds search velocity based on rising or falling edge
-  if (joint_->joint_->calibration->falling && joint_->joint_->calibration->rising){
-    joint_->reference_position_ = *(joint_->joint_->calibration->rising);
-    ROS_DEBUG("Using positive search velocity for joint %s", joint_name.c_str());
-  }
-  else if (joint_->joint_->calibration->falling){
-    joint_->reference_position_ = *(joint_->joint_->calibration->falling);
+  if (joint->calibration->falling && joint->calibration->rising) {
+    RCLCPP_DEBUG(logger, "Using positive search velocity for joint %s", joint_name_.c_str());
+  } else if (joint->calibration->falling) {
     search_velocity_ *= -1.0;
-    ROS_DEBUG("Using negative search velocity for joint %s", joint_name.c_str());
-  }
-  else if (joint_->joint_->calibration->rising){
-    joint_->reference_position_ = *(joint_->joint_->calibration->rising);
-    ROS_DEBUG("Using positive search velocity for joint %s", joint_name.c_str());
+    RCLCPP_DEBUG(logger, "Using negative search velocity for joint %s", joint_name_.c_str());
+  } else if (joint->calibration->rising) {
+    RCLCPP_DEBUG(logger, "Using positive search velocity for joint %s", joint_name_.c_str());
   }
 
-  if (!node_.getParam("joints/wheel_l", joint_name))
-  {
-    ROS_ERROR("No joint given (namespace: %s)", node_.getNamespace().c_str());
-    return false;
-  }
-  if (!(wheel_l_joint_ = robot->getJointState(joint_name)))
-  {
-    ROS_ERROR("Could not find joint %s (namespace: %s)",
-              joint_name.c_str(), node_.getNamespace().c_str());
-    return false;
-  }
-
-  if (!node_.getParam("joints/wheel_r", joint_name))
-  {
-    ROS_ERROR("No joint given (namespace: %s)", node_.getNamespace().c_str());
-    return false;
-  }
-  if (!(wheel_r_joint_ = robot->getJointState(joint_name)))
-  {
-    ROS_ERROR("Could not find joint %s (namespace: %s)",
-              joint_name.c_str(), node_.getNamespace().c_str());
-    return false;
+  for (auto [param, name] : {std::pair<const char *, std::string *>{"joints.wheel_l", &wheel_l_joint_name_},
+                             std::pair<const char *, std::string *>{"joints.wheel_r", &wheel_r_joint_name_}}) {
+    *name = node->get_parameter(param).as_string();
+    if (name->empty()) {
+      RCLCPP_ERROR(logger, "No joint given (namespace: %s)", ns);
+      return controller_interface::CallbackReturn::ERROR;
+    }
+    if (!model.getJoint(*name)) {
+      RCLCPP_ERROR(logger, "Could not find joint \"%s\" (namespace: %s)", name->c_str(), ns);
+      return controller_interface::CallbackReturn::ERROR;
+    }
   }
 
   // Actuator
-
-  std::string actuator_name;
-  if (!node_.getParam("actuator", actuator_name))
-  {
-    ROS_ERROR("No actuator given (namespace: %s)", node_.getNamespace().c_str());
-    return false;
+  actuator_name_ = node->get_parameter("actuator").as_string();
+  if (actuator_name_.empty()) {
+    RCLCPP_ERROR(logger, "No actuator given (namespace: %s)", ns);
+    return controller_interface::CallbackReturn::ERROR;
   }
-  if (!(actuator_ = robot->model_->getActuator(actuator_name)))
-  {
-    ROS_ERROR("Could not find actuator %s (namespace: %s)",
-              actuator_name.c_str(), node_.getNamespace().c_str());
-    return false;
+  if (!calibration::hasActuator(description, actuator_name_)) {
+    RCLCPP_ERROR(logger, "Could not find actuator \"%s\" (namespace: %s)", actuator_name_.c_str(), ns);
+    return controller_interface::CallbackReturn::ERROR;
   }
-
-  bool force_calibration = false;
-  node_.getParam("force_calibration", force_calibration);
 
   state_ = INITIALIZED;
-  joint_->calibrated_ = false;
-  wheel_l_joint_->calibrated_ = false;
-  wheel_r_joint_->calibrated_ = false;
-  if (actuator_->state_.zero_offset_ != 0){
-    if (force_calibration)
-    {
-      ROS_INFO("Joint %s will be recalibrated, but was already calibrated at offset %f", 
-               joint_name.c_str(), actuator_->state_.zero_offset_);
-    }
-    else 
-    {
-      ROS_INFO("Joint %s is already calibrated at offset %f", joint_name.c_str(), actuator_->state_.zero_offset_);
-      state_ = CALIBRATED;
-      joint_->calibrated_ = true;
-      wheel_l_joint_->calibrated_ = true;
-      wheel_r_joint_->calibrated_ = true;
-    }
-  }
-  else{
-    ROS_INFO("Joint %s is not yet calibrated", joint_name.c_str());
-  }
-
+  calibrated_ = false;
 
   // Transmission
-  std::string transmission_name;
-  if (!node_.getParam("transmission", transmission_name))
-  {
-    ROS_ERROR("No transmission given (namespace: %s)", node_.getNamespace().c_str());
-    return false;
+  transmission_name_ = node->get_parameter("transmission").as_string();
+  if (transmission_name_.empty()) {
+    RCLCPP_ERROR(logger, "No transmission given (namespace: %s)", ns);
+    return controller_interface::CallbackReturn::ERROR;
   }
-  if (!(transmission_ = robot->model_->getTransmission(transmission_name)))
-  {
-    ROS_ERROR("Could not find transmission %s (namespace: %s)",
-              transmission_name.c_str(), node_.getNamespace().c_str());
-    return false;
+  if (!calibration::hasTransmission(description, transmission_name_)) {
+    RCLCPP_ERROR(logger, "Could not find transmission \"%s\" (namespace: %s)", transmission_name_.c_str(), ns);
+    return controller_interface::CallbackReturn::ERROR;
   }
 
-  if (!node_.getParam("velocity", search_velocity_))
-  {
-    ROS_ERROR("Velocity value was not specified (namespace: %s)", node_.getNamespace().c_str());
-    return false;
+  if (!cc_.init(node)) {
+    RCLCPP_ERROR(logger, "No p gain specified for caster_pid or wheel_pid (namespace: %s)", ns);
+    return controller_interface::CallbackReturn::ERROR;
   }
-
-  fake_as.push_back(new pr2_hardware_interface::Actuator);
-  fake_js.push_back(new pr2_mechanism_model::JointState);
-
-  if (!cc_.init(robot_, node_))
-    return false;
 
   // advertise service to check calibration
-  is_calibrated_srv_ = node_.advertiseService("is_calibrated", &CasterCalibrationController::isCalibrated, this);
+  is_calibrated_srv_ = node->create_service<QueryCalibrationState>(
+    "~/is_calibrated", [this](const std::shared_ptr<QueryCalibrationState::Request>,
+                              std::shared_ptr<QueryCalibrationState::Response> resp) {
+      RCLCPP_DEBUG(get_node()->get_logger(), "Is calibrated service %d", state_ == CALIBRATED);
+      resp->is_calibrated = (state_ == CALIBRATED);
+    });
 
   // "Calibrated" topic
-  pub_calibrated_.reset(new realtime_tools::RealtimePublisher<std_msgs::Empty>(node_, "calibrated", 1));
-
-  return true;
+  pub_calibrated_.init(node);
+  return controller_interface::CallbackReturn::SUCCESS;
 }
 
-void CasterCalibrationController::starting()
+controller_interface::InterfaceConfiguration CasterCalibrationController::command_interface_configuration() const
 {
+  return {controller_interface::interface_configuration_type::INDIVIDUAL,
+          {joint_name_ + "/effort", wheel_l_joint_name_ + "/effort", wheel_r_joint_name_ + "/effort",
+           joint_name_ + "/calibrated", wheel_l_joint_name_ + "/calibrated", wheel_r_joint_name_ + "/calibrated",
+           actuator_name_ + "/zero_offset"}};
+}
+
+controller_interface::InterfaceConfiguration CasterCalibrationController::state_interface_configuration() const
+{
+  return {controller_interface::interface_configuration_type::INDIVIDUAL,
+          {joint_name_ + "/position", joint_name_ + "/velocity", wheel_l_joint_name_ + "/velocity",
+           wheel_r_joint_name_ + "/velocity", actuator_name_ + "/calibration_reading",
+           actuator_name_ + "/calibration_rising_edge", actuator_name_ + "/calibration_falling_edge"}};
+}
+
+controller_interface::CallbackReturn CasterCalibrationController::on_activate(const rclcpp_lifecycle::State &)
+{
+  // ROS 1 starting()
   state_ = INITIALIZED;
-  actuator_->state_.zero_offset_ = 0.0;
-  joint_->calibrated_ = false;
-  wheel_l_joint_->calibrated_ = false;
-  wheel_r_joint_->calibrated_ = false;
+  zero_offset_ = 0.0;
+  calibrated_ = false;
+  for (size_t i = CMD_CASTER_EFFORT; i <= CMD_WHEEL_R_CALIBRATED; ++i) {
+    (void)command_interfaces_[i].set_value(0.0);
+  }
+  (void)command_interfaces_[CMD_ZERO_OFFSET].set_value(zero_offset_);
+  return controller_interface::CallbackReturn::SUCCESS;
 }
 
-
-bool CasterCalibrationController::isCalibrated(pr2_controllers_msgs::QueryCalibrationState::Request& req,
-					       pr2_controllers_msgs::QueryCalibrationState::Response& resp)
+controller_interface::CallbackReturn CasterCalibrationController::on_deactivate(const rclcpp_lifecycle::State &)
 {
-  ROS_DEBUG("Is calibrated service %d", state_ == CALIBRATED);
-  resp.is_calibrated = (state_ == CALIBRATED);
-  return true;
+  for (size_t i : {CMD_CASTER_EFFORT, CMD_WHEEL_L_EFFORT, CMD_WHEEL_R_EFFORT}) {
+    (void)command_interfaces_[i].set_value(0.0);
+  }
+  return controller_interface::CallbackReturn::SUCCESS;
 }
 
-
-
-void CasterCalibrationController::update()
+controller_interface::return_type CasterCalibrationController::update(const rclcpp::Time & time, const rclcpp::Duration &)
 {
-  assert(joint_);
-  assert(actuator_);
-  ros::Time time = robot_->getTime();
+  const double position = calibration::value(state_interfaces_[POSITION]);
+  const bool calibration_reading = static_cast<int>(calibration::value(state_interfaces_[CALIBRATION_READING])) & 1;
 
-  switch(state_)
-  {
-  case INITIALIZED:
-    cc_.steer_velocity_ = 0.0;
-    cc_.drive_velocity_ = 0.0;
-    state_ = BEGINNING;
-    break;
-  case BEGINNING:
-    beginning_ = time;
-    original_switch_state_ = actuator_->state_.calibration_reading_ & 1;
-    original_position_ = joint_->position_;
-    cc_.steer_velocity_ = (original_switch_state_ ? -search_velocity_ : search_velocity_);
-    state_ = MOVING;
-    break;
-  case MOVING: {
-    bool switch_state_ = actuator_->state_.calibration_reading_ & 1;
-    if (switch_state_ != original_switch_state_)
-    {
-      // detect when we hit the wrong transition because someone pushed the caster during calibration
-      if ((cc_.steer_velocity_ > 0.0 && (joint_->position_ - original_position_) < 0) ||
-          (cc_.steer_velocity_ < 0.0 && (joint_->position_ - original_position_) > 0))
-      {
-        state_ = BEGINNING;
-        ROS_ERROR("Caster hit the falling edge instead of the rising edge. Calibrating again...");
-        ros::Duration(1.0).sleep();  // give caster some time to move away from transition
-        break;
-      }
-
-      // Where was the joint when the optical switch triggered?
-      if (switch_state_ == true)
-        actuator_->state_.zero_offset_ = actuator_->state_.last_calibration_rising_edge_;
-      else
-        actuator_->state_.zero_offset_ = actuator_->state_.last_calibration_falling_edge_;
-      
-      joint_->calibrated_ = true;
-      wheel_l_joint_->calibrated_ = true;
-      wheel_r_joint_->calibrated_ = true;
-      
-      state_ = CALIBRATED;
+  switch (state_) {
+    case INITIALIZED:
       cc_.steer_velocity_ = 0.0;
-    }
-    else
-      {
-      // The caster is not strong enough to consistently move.  The
-      // rest of this block contains the hacks to ensure that
-      // calibration always completes.
-      if (time > beginning_ + ros::Duration(6.0))
-      {
-        if ((unstick_iter_ / 1000) % 2 == 0)
-          cc_.steer_velocity_ = 4.0 * (original_switch_state_ ? -search_velocity_ : search_velocity_);
+      cc_.drive_velocity_ = 0.0;
+      state_ = BEGINNING;
+      break;
+    case BEGINNING:
+      beginning_ns_ = time.nanoseconds();
+      original_switch_state_ = calibration_reading;
+      original_position_ = position;
+      cc_.steer_velocity_ = (original_switch_state_ ? -search_velocity_ : search_velocity_);
+      state_ = MOVING;
+      break;
+    case MOVING: {
+      bool switch_state_ = calibration_reading;
+      if (switch_state_ != original_switch_state_) {
+        // detect when we hit the wrong transition because someone pushed the caster during calibration
+        if ((cc_.steer_velocity_ > 0.0 && (position - original_position_) < 0) ||
+            (cc_.steer_velocity_ < 0.0 && (position - original_position_) > 0)) {
+          // ROS 1: state_ = BEGINNING after ros::Duration(1.0).sleep() in the realtime loop.
+          state_ = WAITING;
+          wait_until_ns_ = time.nanoseconds() + 1000000000LL;  // give caster some time to move away from transition
+          break;
+        }
+
+        // Where was the joint when the optical switch triggered?
+        if (switch_state_ == true)
+          zero_offset_ = calibration::value(state_interfaces_[RISING_EDGE]);
         else
-          cc_.steer_velocity_ = 0.0;
-        ++unstick_iter_;
+          zero_offset_ = calibration::value(state_interfaces_[FALLING_EDGE]);
+
+        calibrated_ = true;
+        state_ = CALIBRATED;
+        cc_.steer_velocity_ = 0.0;
+      } else {
+        // The caster is not strong enough to consistently move.  The
+        // rest of this block contains the hacks to ensure that
+        // calibration always completes.
+
+        if (time.nanoseconds() > beginning_ns_ + 6000000000LL) {
+          if ((unstick_iter_ / 1000) % 2 == 0)
+            cc_.steer_velocity_ = 4.0 * (original_switch_state_ ? -search_velocity_ : search_velocity_);
+          else
+            cc_.steer_velocity_ = 0.0;
+          ++unstick_iter_;
+        } else
+          unstick_iter_ = 0;
       }
-      else
-        unstick_iter_ = 0;
+      break;
     }
-    break;
-  }
-  case CALIBRATED:
-    cc_.steer_velocity_ = 0.0;
-    if (pub_calibrated_) {
-      if (last_publish_time_ + ros::Duration(0.5) < robot_->getTime())  {
-	if (pub_calibrated_->trylock())  {
-          last_publish_time_ = robot_->getTime();
-	  pub_calibrated_->unlockAndPublish();
-	}
+    case CALIBRATED:
+      cc_.steer_velocity_ = 0.0;
+      pub_calibrated_.publish(time);
+      break;
+    case WAITING:
+      if (time.nanoseconds() >= wait_until_ns_) {
+        state_ = BEGINNING;
       }
-    }
-    break;
+      break;
   }
 
-  if (state_ != CALIBRATED)
-    cc_.update();
+  double caster_effort = 0.0, wheel_l_effort = 0.0, wheel_r_effort = 0.0;
+  if (state_ != CALIBRATED && state_ != WAITING) {
+    cc_.update(time, calibration::value(state_interfaces_[VELOCITY]), calibration::value(state_interfaces_[WHEEL_L_VELOCITY]),
+               calibration::value(state_interfaces_[WHEEL_R_VELOCITY]), caster_effort, wheel_l_effort, wheel_r_effort);
+  }
+
+  const double flag = calibrated_ ? 1.0 : 0.0;
+  (void)command_interfaces_[CMD_CASTER_EFFORT].set_value(caster_effort);
+  (void)command_interfaces_[CMD_WHEEL_L_EFFORT].set_value(wheel_l_effort);
+  (void)command_interfaces_[CMD_WHEEL_R_EFFORT].set_value(wheel_r_effort);
+  (void)command_interfaces_[CMD_CASTER_CALIBRATED].set_value(flag);
+  (void)command_interfaces_[CMD_WHEEL_L_CALIBRATED].set_value(flag);
+  (void)command_interfaces_[CMD_WHEEL_R_CALIBRATED].set_value(flag);
+  (void)command_interfaces_[CMD_ZERO_OFFSET].set_value(zero_offset_);
+  return controller_interface::return_type::OK;
 }
 
-} // namespace
+}  // namespace controller
+
+PLUGINLIB_EXPORT_CLASS(controller::CasterCalibrationController, controller_interface::ControllerInterface)

@@ -33,14 +33,15 @@
  *********************************************************************/
 
 /* ROS 2 port of WristCalibrationController as a ros2_control controller (D47). The calibration is
- * ROS 1's, unchanged on purpose (D47 records why it is the likely cause of the "wrist roll off by
- * the flag's width" calibrations): the flex is driven to the high side until its switch has read
- * high for 1000 cycles, then calibrated across the falling edge in the positive direction; the
+ * ROS 1's, except for the roll search: the flex is driven to the high side until its switch has
+ * read high for 1000 cycles, then calibrated across the falling edge in the positive direction; the
  * roll is calibrated across the rising edge in the positive direction, leaving the switch first
- * (MOVING_ROLL_TO_LOW) if it reads high, with no debounce and no check of the direction the edge
- * was crossed in. Both offsets come from the transmission math on "fake" actuators, interpolating
+ * (MOVING_ROLL_TO_LOW) if it reads high. ROS 1 took the first rising edge after that. Here it
+ * must come after at least 90 deg of positive motion with the switch low; otherwise the search goes
+ * on to the next low part (D47: the right wrist's flag has gaps of up to 22 deg, the real low part
+ * is 181 deg). Both offsets come from the transmission math on "fake" actuators, interpolating
  * the actuator that has no switch. Both joints share one PID (`pid`) in two
- * JointVelocityControllers (with ROS 1's first-update dt). Changes:
+ * JointVelocityControllers (with ROS 1's first-update dt). Other changes:
  *  - through pr2_ros2_control's interfaces instead of the mechanism model: commands
  *    <flex_joint>/effort, <roll_joint>/effort, <flex_joint>/calibrated, <roll_joint>/calibrated,
  *    <actuator_l>/zero_offset, <actuator_r>/zero_offset; states <flex_joint>/velocity,
@@ -98,6 +99,9 @@ protected:
   // Positions of the actuators when the flex/roll optical switches were hit.
   double flex_switch_l_ = 0.0, flex_switch_r_ = 0.0;
   double roll_switch_l_ = 0.0, roll_switch_r_ = 0.0;
+
+  // Roll positions since the switch went low: where the positive motion began, and its maximum.
+  double roll_low_start_ = 0.0, roll_low_peak_ = 0.0;
 
   // Actuator positions in the previous update.
   double prev_actuator_l_position_ = 0.0, prev_actuator_r_position_ = 0.0;

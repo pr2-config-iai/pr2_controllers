@@ -13,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <hardware_interface/handle.hpp>
@@ -166,6 +167,7 @@ struct WristSim
   double zo_true[2] = {1234.5, -987.25};  // RIGHT_MOTOR, LEFT_MOTOR
   double p[2] = {0.0, 0.0}, v[2] = {0.0, 0.0};  // flex, roll
   double roll_flag_width = M_PI / 2;
+  std::vector<std::pair<double, double>> roll_gaps;  // low parts inside the flag, rad after its rising edge
   double inertia = 0.02, damping = 0.2;
   double external_roll_torque = 0.0;
   bool glitch_after_roll_falling_edge = false;  // one cycle of "high" just after the falling edge
@@ -183,7 +185,11 @@ struct WristSim
   bool flexReading(const double q[2]) const { return q[0] < kFlexEdge + tm.joint_offset[0]; }
   bool rollReading(const double q[2]) const
   {
-    return wrapTo2Pi(q[1] - kRollEdge - tm.joint_offset[1]) < roll_flag_width;
+    const double a = wrapTo2Pi(q[1] - kRollEdge - tm.joint_offset[1]);
+    for (const auto & gap : roll_gaps) {
+      if (a >= gap.first && a < gap.second) return false;
+    }
+    return a < roll_flag_width;
   }
   // Where between q0 and q1 a reading changes (bisection on the straight path).
   template <class F>
@@ -412,33 +418,110 @@ TEST_F(WristCalibration, CleanRollInsideTheFlag)
   EXPECT_NEAR(err[1], 0.0, 1e-6);
 }
 
-TEST_F(WristCalibration, FlickerAtTheFallingEdgeOffsetsTheRollByTheFlagWidth)
+TEST_F(WristCalibration, FlickerAtTheFallingEdge)
 {
-  // D47 suspect (a): MOVING_ROLL_TO_LOW -> MOVING_ROLL has no debounce. One cycle of "high"
-  // after leaving the flag is taken as the rising edge: the roll is off by the flag's width.
-  // As in ROS 1; JointCalibrationController debounces this transition for 200 cycles.
+  // D47 suspect (a): one cycle of "high" just after leaving the flag. ROS 1 took it as the rising
+  // edge, and the roll was off by the flag's width.
   WristSim sim;
   sim.glitch_after_roll_falling_edge = true;
   double err[2];
   run(sim, -1.0, kRollEdge + kRollOffset + 0.5, err);
+  EXPECT_FALSE(sim.glitch_after_roll_falling_edge) << "no flicker happened";
   EXPECT_NEAR(err[0], 0.0, 1e-6);
-  // The flag's width, plus the cycle of motion between the edge and the flicker (~1.2 mrad).
-  EXPECT_NEAR(err[1], -sim.roll_flag_width, 3e-3);
+  EXPECT_NEAR(err[1], 0.0, 1e-6);
 }
 
-TEST_F(WristCalibration, PushedBackIntoTheFlagOffsetsTheRollByTheFlagWidth)
+TEST_F(WristCalibration, PushedBackIntoTheFlag)
 {
-  // D47 suspect (b): no direction check. The roll starts just past the flag; something turns it
-  // back across the falling edge during MOVING_ROLL: that edge is taken as the rising edge.
-  // As in ROS 1; JointCalibrationController detects this and calibrates again.
+  // D47 suspect (b): the roll starts just past the flag, and something turns it back across the
+  // falling edge during MOVING_ROLL. ROS 1 took that edge as the rising edge.
   WristSim sim;
   double err[2];
+  bool searching = false, entered = false;  // pushed until it is back in the flag for the first time
   run(sim, -0.3, kRollEdge + kRollOffset + sim.roll_flag_width + 0.05, err,
-      [](WristSim & s, int state, double) {
-        s.external_roll_torque = state == TestWristController::kMovingRoll ? -8.0 : 0.0;
+      [&](WristSim & s, int state, double) {
+        searching = searching || state == TestWristController::kMovingRoll;
+        entered = entered || (searching && s.reading_r);
+        s.external_roll_torque = searching && !entered ? -8.0 : 0.0;
       });
+  EXPECT_TRUE(entered) << "the roll was not pushed back into the flag";
   EXPECT_NEAR(err[0], 0.0, 1e-6);
-  EXPECT_NEAR(err[1], -sim.roll_flag_width, 1e-3);
+  EXPECT_NEAR(err[1], 0.0, 1e-6);
+}
+
+TEST_F(WristCalibration, PushedBackAfterEnoughTravel)
+{
+  // Far enough with the switch low, then pushed all the way back across the falling edge: the
+  // motion before the reversal must not count.
+  WristSim sim;
+  double err[2];
+  const double flag_end = kRollEdge + kRollOffset + sim.roll_flag_width;
+  bool pushing = false, pushed = false;
+  run(sim, -0.3, flag_end + 0.05, err, [&](WristSim & s, int state, double) {
+    if (!pushed && state == TestWristController::kMovingRoll && s.p[1] > flag_end + 2.0) pushing = pushed = true;
+    if (pushing && s.reading_r) pushing = false;
+    s.external_roll_torque = pushing ? -8.0 : 0.0;
+  });
+  EXPECT_TRUE(pushed);
+  EXPECT_NEAR(err[0], 0.0, 1e-6);
+  EXPECT_NEAR(err[1], 0.0, 1e-6);
+}
+
+// The flags measured on the robot on 2026-12-01 (D47), in degrees after the rising edge. The
+// simulated wrist is the left one; only the flag is the right wrist's.
+class MeasuredFlag : public WristCalibration
+{
+protected:
+  static double rad(double deg) { return deg * M_PI / 180; }
+  static WristSim rightFlag(bool blip)
+  {
+    WristSim sim;
+    sim.roll_flag_width = rad(178.7);
+    sim.roll_gaps = {{rad(58.5), rad(80.4)}, {rad(110.2), rad(118.1)}, {rad(131.7), rad(142.7)}};
+    if (blip) {  // "on" at 102.7 to 103.6, seen in some of the turns
+      sim.roll_gaps.push_back({rad(87.1), rad(102.7)});
+      sim.roll_gaps.push_back({rad(103.6), rad(105.4)});
+    } else {
+      sim.roll_gaps.push_back({rad(87.1), rad(105.4)});
+    }
+    return sim;
+  }
+  /// Calibrates from starts all around the turn; returns how many were wrong.
+  int sweep(std::function<WristSim()> make)
+  {
+    int wrong = 0;
+    for (int deg = 0; deg < 360; deg += 5) {
+      WristSim sim = make();
+      double err[2] = {1.0, 1.0};
+      run(sim, -0.3, kRollEdge + kRollOffset + rad(deg + 0.25), err);
+      EXPECT_NEAR(err[0], 0.0, 1e-6) << "start " << deg;
+      EXPECT_NEAR(err[1], 0.0, 1e-6) << "start " << deg << " deg after the edge: off by " << err[1] * 180 / M_PI << " deg";
+      wrong += std::abs(err[1]) > 1e-6;
+    }
+    return wrong;
+  }
+};
+
+TEST_F(MeasuredFlag, RightWristAllStarts) { EXPECT_EQ(sweep([] { return rightFlag(false); }), 0); }
+
+TEST_F(MeasuredFlag, RightWristWithBlipAllStarts) { EXPECT_EQ(sweep([] { return rightFlag(true); }), 0); }
+
+TEST_F(MeasuredFlag, RightWristWithFlickerAllStarts)
+{
+  EXPECT_EQ(sweep([] {
+    WristSim sim = rightFlag(true);
+    sim.glitch_after_roll_falling_edge = true;
+    return sim;
+  }), 0);
+}
+
+TEST_F(MeasuredFlag, LeftWristAllStarts)
+{
+  EXPECT_EQ(sweep([] {
+    WristSim sim;
+    sim.roll_flag_width = rad(178.9);
+    return sim;
+  }), 0);
 }
 
 // ---- JointCalibrationController on a simple transmission (test_joint, reduction 10) ----

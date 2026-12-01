@@ -35,11 +35,12 @@
 /*
  * Author: Stuart Glaser
  *
- * ROS 2 port, see wrist_calibration_controller.h. update() is ROS 1's.
+ * ROS 2 port, see wrist_calibration_controller.h. update() is ROS 1's, except the roll search (D47).
  */
 
 #include "pr2_calibration_controllers/wrist_calibration_controller.h"
 
+#include <algorithm>
 #include <cmath>
 
 #include <pluginlib/class_list_macros.hpp>
@@ -55,6 +56,13 @@ constexpr size_t CMD_FLEX_EFFORT = 0, CMD_ROLL_EFFORT = 1, CMD_FLEX_CALIBRATED =
                  CMD_L_ZERO_OFFSET = 4, CMD_R_ZERO_OFFSET = 5;
 constexpr size_t FLEX_VELOCITY = 0, ROLL_VELOCITY = 1, L_POSITION = 2, R_POSITION = 3, L_READING = 4, R_READING = 5,
                  L_FALLING_EDGE = 6, R_RISING_EDGE = 7;
+
+// The roll's rising edge only counts after the switch has read low over this much positive motion
+// (rad). Measured (D47): the real low part is 181 deg on both wrists, the gaps in the right wrist's
+// flag are at most 22 deg.
+constexpr double kMinRollLowTravel = M_PI / 2;
+// Moving back further than this (rad) starts that motion again; less is encoder noise.
+constexpr double kRollReverseTolerance = 0.01;
 }  // namespace
 
 controller_interface::CallbackReturn WristCalibrationController::on_init()
@@ -242,6 +250,14 @@ controller_interface::return_type WristCalibrationController::update(const rclcp
   auto logger = get_node()->get_logger();
   const char * ns = get_node()->get_fully_qualified_name();
 
+  // The (uncalibrated) roll position, for the travel with the switch low. From the transmission,
+  // because the roll's actuator also moves with the flex.
+  double roll_as[2], roll_js[2];
+  roll_as[calibration::WristTransmissionMath::LEFT_MOTOR] = actuator_l_position;
+  roll_as[calibration::WristTransmissionMath::RIGHT_MOTOR] = actuator_r_position;
+  transmission_.propagatePosition(roll_as, roll_js);
+  const double roll_position = roll_js[calibration::WristTransmissionMath::ROLL_JOINT];
+
   switch (state_) {
     case INITIALIZED:
       zero_offset_l_ = 0;
@@ -303,6 +319,7 @@ controller_interface::return_type WristCalibrationController::update(const rclcp
 
         // Now we calibrate the roll joint
         vc_flex_.setCommand(0);
+        roll_low_start_ = roll_low_peak_ = roll_position;
         if (actuator_r_reading)
           state_ = MOVING_ROLL_TO_LOW;
         else
@@ -312,12 +329,23 @@ controller_interface::return_type WristCalibrationController::update(const rclcp
     }
     case MOVING_ROLL_TO_LOW:
       vc_roll_.setCommand(roll_search_velocity_);
-      if (actuator_r_reading == false)
+      if (actuator_r_reading == false) {
+        roll_low_start_ = roll_low_peak_ = roll_position;
         state_ = MOVING_ROLL;
+      }
       break;
     case MOVING_ROLL: {
       // Calibrates across the rising edge in the positive joint direction.
       vc_roll_.setCommand(roll_search_velocity_);
+      // Not in ROS 1 (D47): only after enough positive motion with the switch low. Otherwise it is
+      // the end of a gap in the flag, switch noise, or the falling edge crossed backwards.
+      if (roll_position < roll_low_peak_ - kRollReverseTolerance)
+        roll_low_start_ = roll_low_peak_ = roll_position;
+      roll_low_peak_ = std::max(roll_low_peak_, roll_position);
+      if (actuator_r_reading && roll_position - roll_low_start_ < kMinRollLowTravel) {
+        state_ = MOVING_ROLL_TO_LOW;
+        break;
+      }
       if (actuator_r_reading) {
         roll_switch_r_ = calibration::value(state_interfaces_[R_RISING_EDGE]);
 

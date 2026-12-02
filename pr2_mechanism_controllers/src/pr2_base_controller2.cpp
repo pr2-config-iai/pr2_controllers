@@ -62,6 +62,8 @@ controller_interface::CallbackReturn Pr2BaseController2::on_init()
     auto_declare<double>("max_rotational_acceleration", 10.0);
     auto_declare<double>("kp_caster_steer", 80.0);
     auto_declare<double>("timeout", 1.0);
+    auto_declare<double>("steering_distance_per_radian", 0.0);
+    auto_declare<double>("min_steering_turn_rate", 0.0);
     auto_declare<double>("state_publish_rate", 2.0);
     auto_declare<double>("feedforward_trans", 0.0);
     auto_declare<double>("feedforward_rot", 0.0);
@@ -106,6 +108,14 @@ controller_interface::CallbackReturn Pr2BaseController2::on_configure(const rclc
   max_accel_.angular.z = node->get_parameter("max_rotational_acceleration").as_double();
   kp_caster_steer_ = node->get_parameter("kp_caster_steer").as_double();
   timeout_ = node->get_parameter("timeout").as_double();
+  {
+    double caster_radius = 0.0;
+    for (const auto & caster : base_kinematics_.caster_) {
+      caster_radius += std::hypot(caster.offset_.x, caster.offset_.y) / base_kinematics_.num_casters_;
+    }
+    steering_direction_.configure(caster_radius, node->get_parameter("steering_distance_per_radian").as_double(),
+                                  node->get_parameter("min_steering_turn_rate").as_double());
+  }
   state_publish_rate_ = node->get_parameter("state_publish_rate").as_double();
   feedforward_trans_ = node->get_parameter("feedforward_trans").as_double();
   feedforward_rot_ = node->get_parameter("feedforward_rot").as_double();
@@ -302,6 +312,15 @@ controller_interface::CallbackReturn Pr2BaseController2::on_activate(const rclcp
   for (auto & c : base_kinematics_.caster_) {
     c.steer_angle_stored_ = c.joint_->position_;
   }
+  // Steer for the translation the casters point along on average, as lines (doubled angles).
+  {
+    double sin_sum = 0.0, cos_sum = 0.0;
+    for (const auto & c : base_kinematics_.caster_) {
+      sin_sum += std::sin(2.0 * c.joint_->position_);
+      cos_sum += std::cos(2.0 * c.joint_->position_);
+    }
+    steering_direction_.reset(0.5 * std::atan2(sin_sum, cos_sum));
+  }
   // As ROS 1 starting(): PID integrals, filter histories and the state publishing time carry over
   // (the filters and PIDs start fresh only when configured; the first state message goes out on
   // the first update).
@@ -420,9 +439,15 @@ void Pr2BaseController2::computeDesiredCasterSteer(const double & dT)
   }
   caster_vel_filter_.update(filtered_velocity_, filtered_velocity_);
 
+  const bool commanded = trans_vel >= EPS || fabs(cmd_vel_.angular.z) >= EPS;
+  if (commanded) {
+    steering_direction_.update(cmd_vel_, dT);
+  }
+  const geometry_msgs::msg::Twist steering_twist = steering_direction_.twist();
+
   for (int i = 0; i < base_kinematics_.num_casters_; i++) {
-    result = base_kinematics_.pointVel2D(base_kinematics_.caster_[i].offset_, cmd_vel_);
-    if (trans_vel < EPS && fabs(cmd_vel_.angular.z) < EPS) {
+    result = base_kinematics_.pointVel2D(base_kinematics_.caster_[i].offset_, steering_twist);
+    if (!commanded) {
       steer_angle_desired = base_kinematics_.caster_[i].steer_angle_stored_;
     } else {
       steer_angle_desired = atan2(result.linear.y, result.linear.x);

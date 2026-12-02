@@ -4,6 +4,14 @@ Changelog for package pr2_mechanism_controllers
 
 2.0.0 (unreleased)
 ------------------
+* Pr2BaseController2: with ``steering_distance_per_radian`` > 0 the casters steer for one
+  motion of the base, kept as the direction of (vx, vy, wz * caster radius) and counted as a
+  line, which turns towards the command's direction by at most the commanded distance divided by
+  ``steering_distance_per_radian``, or by ``min_steering_turn_rate`` * dT if that is more. Small
+  commands that keep changing direction then barely turn the casters, and the casters always
+  steer for a motion of the base they can roll along together. On activation the direction is
+  the casters' mean direction. Both parameters default to 0, which steers each caster for the
+  command at once, as ROS 1 did.
 * Port to ROS 2 (Jazzy) as ros2_control controllers. The base is built:
   ``pr2_mechanism_controllers/Pr2BaseController2`` and ``pr2_mechanism_controllers/Pr2Odometry``
   (library ``pr2_mechanism_controllers_base``), plus all messages; and the grippers:

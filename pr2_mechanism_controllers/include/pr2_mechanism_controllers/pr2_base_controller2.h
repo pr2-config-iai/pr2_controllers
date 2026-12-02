@@ -48,7 +48,10 @@
  *    kept while the port is being tested, may go back to ROS 1's);
  *  - activation needs <caster joint>/calibrated (exported by pr2_ros2_control) to be 1 for every
  *    caster: ROS 1 refused to load with uncalibrated casters;
- *  - the unused per-caster JointVelocityControllers are not created.
+ *  - the unused per-caster JointVelocityControllers are not created;
+ *  - with steering_distance_per_radian > 0 the casters steer for one motion of the base that
+ *    turns towards the command per distance commanded (see steering_direction.h) instead of
+ *    each for the command at once.
  */
 #ifndef PR2_MECHANISM_CONTROLLERS__PR2_BASE_CONTROLLER2_H
 #define PR2_MECHANISM_CONTROLLERS__PR2_BASE_CONTROLLER2_H
@@ -67,6 +70,7 @@
 #include <pr2_mechanism_controllers/base_kinematics.h>
 #include <pr2_mechanism_controllers/msg/base_controller_state2.hpp>
 #include <pr2_mechanism_controllers/ros1_compat.h>
+#include <pr2_mechanism_controllers/steering_direction.h>
 
 namespace controller
 {
@@ -133,6 +137,9 @@ private:
   /// Current command, ramped towards desired_vel_ within the acceleration limits.
   geometry_msgs::msg::Twist cmd_vel_;
   geometry_msgs::msg::Twist desired_vel_;
+
+  // The motion all casters steer for (see steering_direction.h).
+  SteeringDirection steering_direction_;
 
   std::vector<Ros1Pid> caster_position_pid_;
   std::vector<Ros1Pid> wheel_pid_controllers_;

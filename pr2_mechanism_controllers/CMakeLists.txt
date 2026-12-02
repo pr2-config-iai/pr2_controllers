@@ -37,6 +37,7 @@ add_library(${PROJECT_NAME}_base SHARED
   src/base_kinematics.cpp
   src/pr2_base_controller2.cpp
   src/pr2_odometry.cpp
+  src/steering_direction.cpp
 )
 target_compile_features(${PROJECT_NAME}_base PUBLIC cxx_std_17)
 target_include_directories(${PROJECT_NAME}_base PUBLIC
@@ -84,6 +85,8 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_base_port test/test_base_port.cpp)
   target_link_libraries(test_base_port ${PROJECT_NAME}_base)
+  ament_add_gtest(test_steering_direction test/test_steering_direction.cpp)
+  target_link_libraries(test_steering_direction ${PROJECT_NAME}_base)
 endif()
 
 ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)

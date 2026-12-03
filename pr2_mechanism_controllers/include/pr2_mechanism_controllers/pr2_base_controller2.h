@@ -51,7 +51,11 @@
  *  - the unused per-caster JointVelocityControllers are not created;
  *  - with steering_distance_per_radian > 0 the casters steer for one motion of the base that
  *    turns towards the command per distance commanded (see steering_direction.h) instead of
- *    each for the command at once.
+ *    each for the command at once;
+ *  - the feedforward is added to the ramped command for the wheels only, so the casters steer
+ *    for the command as sent and the state's command is the command without it (ROS 1 added it
+ *    to the command before the ramp), and it can ramp in below feedforward_trans_ramp and
+ *    feedforward_rot_ramp (see velocity_feedforward.h).
  */
 #ifndef PR2_MECHANISM_CONTROLLERS__PR2_BASE_CONTROLLER2_H
 #define PR2_MECHANISM_CONTROLLERS__PR2_BASE_CONTROLLER2_H
@@ -71,6 +75,7 @@
 #include <pr2_mechanism_controllers/msg/base_controller_state2.hpp>
 #include <pr2_mechanism_controllers/ros1_compat.h>
 #include <pr2_mechanism_controllers/steering_direction.h>
+#include <pr2_mechanism_controllers/velocity_feedforward.h>
 
 namespace controller
 {
@@ -86,7 +91,7 @@ public:
   controller_interface::CallbackReturn on_deactivate(const rclcpp_lifecycle::State & previous_state) override;
   controller_interface::return_type update(const rclcpp::Time & time, const rclcpp::Duration & period) override;
 
-  /// ROS 1 setCommand(): feedforward and velocity limits, stored for the realtime loop.
+  /// ROS 1 setCommand(): velocity limits, stored for the realtime loop.
   void setCommand(const geometry_msgs::msg::Twist & cmd_vel);
   /// The current (ramped) velocity command.
   geometry_msgs::msg::Twist getCommand() const { return cmd_vel_; }
@@ -114,8 +119,6 @@ private:
   std::vector<std::string> joint_names_;
 
   double timeout_ = 1.0;
-  double feedforward_trans_ = 0.0;
-  double feedforward_rot_ = 0.0;
   double max_translational_velocity_ = 0.5;
   double max_rotational_velocity_ = 10.0;
   double kp_caster_steer_ = 80.0;  // read as in ROS 1, unused there too
@@ -132,7 +135,7 @@ private:
   bool cmd_valid_ = false;        // a command arrived since activation
   rclcpp::Time cmd_received_timestamp_{0, 0, RCL_ROS_TIME};
 
-  /// Input command after feedforward and limits (ROS 1 cmd_vel_t_), written by setCommand.
+  /// Input command after the limits (ROS 1 cmd_vel_t_), written by setCommand.
   geometry_msgs::msg::Twist cmd_vel_t_;
   /// Current command, ramped towards desired_vel_ within the acceleration limits.
   geometry_msgs::msg::Twist cmd_vel_;
@@ -140,6 +143,8 @@ private:
 
   // The motion all casters steer for (see steering_direction.h).
   SteeringDirection steering_direction_;
+  // Added to cmd_vel_ for the wheels only (see velocity_feedforward.h).
+  VelocityFeedforward feedforward_;
 
   std::vector<Ros1Pid> caster_position_pid_;
   std::vector<Ros1Pid> wheel_pid_controllers_;

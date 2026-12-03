@@ -67,6 +67,8 @@ controller_interface::CallbackReturn Pr2BaseController2::on_init()
     auto_declare<double>("state_publish_rate", 2.0);
     auto_declare<double>("feedforward_trans", 0.0);
     auto_declare<double>("feedforward_rot", 0.0);
+    auto_declare<double>("feedforward_trans_ramp", 0.0);
+    auto_declare<double>("feedforward_rot_ramp", 0.0);
     auto_declare<std::vector<double>>("caster_velocity_filter.params.a", std::vector<double>());
     auto_declare<std::vector<double>>("caster_velocity_filter.params.b", std::vector<double>());
     auto_declare<std::vector<double>>("wheel_velocity_filter.params.a", std::vector<double>());
@@ -117,8 +119,11 @@ controller_interface::CallbackReturn Pr2BaseController2::on_configure(const rclc
                                   node->get_parameter("min_steering_turn_rate").as_double());
   }
   state_publish_rate_ = node->get_parameter("state_publish_rate").as_double();
-  feedforward_trans_ = node->get_parameter("feedforward_trans").as_double();
-  feedforward_rot_ = node->get_parameter("feedforward_rot").as_double();
+  feedforward_.configure(node->get_parameter("feedforward_trans").as_double(),
+                         node->get_parameter("feedforward_rot").as_double(),
+                         node->get_parameter("feedforward_trans_ramp").as_double(),
+                         node->get_parameter("feedforward_rot_ramp").as_double(), max_translational_velocity_,
+                         max_rotational_velocity_);
   if (state_publish_rate_ <= 0.0) {
     publish_state_ = false;
     state_publish_time_ = 0.0;
@@ -216,25 +221,19 @@ controller_interface::InterfaceConfiguration Pr2BaseController2::state_interface
 void Pr2BaseController2::setCommand(const geometry_msgs::msg::Twist & cmd_vel)
 {
   double vel_mag = sqrt(cmd_vel.linear.x * cmd_vel.linear.x + cmd_vel.linear.y * cmd_vel.linear.y);
-  double clamped_vel_mag = 0;
   if (vel_mag > EPS) {
-    double vel_mag_feedforward = vel_mag + feedforward_trans_;
-    clamped_vel_mag = std::clamp(vel_mag_feedforward, -max_translational_velocity_, max_translational_velocity_);
+    double clamped_vel_mag = std::min(vel_mag, max_translational_velocity_);
     cmd_vel_t_.linear.x = cmd_vel.linear.x * clamped_vel_mag / vel_mag;
     cmd_vel_t_.linear.y = cmd_vel.linear.y * clamped_vel_mag / vel_mag;
   } else {
     cmd_vel_t_.linear.x = 0.0;
     cmd_vel_t_.linear.y = 0.0;
   }
-  double rot_feedforward = 0;
   if (fabs(cmd_vel.angular.z) > EPS) {
-    if (cmd_vel.angular.z > 0) {
-      rot_feedforward = cmd_vel.angular.z + feedforward_rot_;
-    } else {
-      rot_feedforward = cmd_vel.angular.z - feedforward_rot_;
-    }
+    cmd_vel_t_.angular.z = std::clamp(cmd_vel.angular.z, -max_rotational_velocity_, max_rotational_velocity_);
+  } else {
+    cmd_vel_t_.angular.z = 0.0;
   }
-  cmd_vel_t_.angular.z = std::clamp(rot_feedforward, -max_rotational_velocity_, max_rotational_velocity_);
 
   Command c;
   c.twist = cmd_vel_t_;
@@ -485,12 +484,13 @@ void Pr2BaseController2::computeDesiredWheelSpeeds(const double & dT)
   }
   wheel_vel_filter_.update(filtered_wheel_velocity_, filtered_wheel_velocity_);
 
+  const geometry_msgs::msg::Twist wheel_command = feedforward_.apply(cmd_vel_);
   double steer_angle_actual = 0;
   for (int i = 0; i < base_kinematics_.num_wheels_; i++) {
     base_kinematics_.wheel_[i].updatePosition();
     caster_2d_velocity.angular.z = 0.0 - base_kinematics_.wheel_[i].parent_->caster_position_error_;
     steer_angle_actual = base_kinematics_.wheel_[i].parent_->joint_->position_;
-    wheel_point_velocity = base_kinematics_.pointVel2D(base_kinematics_.wheel_[i].position_, cmd_vel_);
+    wheel_point_velocity = base_kinematics_.pointVel2D(base_kinematics_.wheel_[i].position_, wheel_command);
     wheel_caster_steer_component =
       base_kinematics_.pointVel2D(base_kinematics_.wheel_[i].offset_, caster_2d_velocity);
 

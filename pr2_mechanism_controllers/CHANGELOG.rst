@@ -4,6 +4,12 @@ Changelog for package pr2_mechanism_controllers
 
 2.0.0 (unreleased)
 ------------------
+* Pr2BaseController2: the feedforward (``feedforward_trans``, ``feedforward_rot``) is added to the
+  ramped command for the wheels only, so the casters steer for the command as sent, and the
+  state's ``command`` no longer contains it; ROS 1 added it in ``setCommand``, before the
+  acceleration ramp. Below ``feedforward_trans_ramp`` m/s and ``feedforward_rot_ramp`` rad/s it
+  scales down linearly to 0, so small commands that change sign are not turned into steps of the
+  full feedforward. Both ramps default to 0, the full feedforward for any command, as in ROS 1.
 * Pr2BaseController2: with ``steering_distance_per_radian`` > 0 the casters steer for one
   motion of the base, kept as the direction of (vx, vy, wz * caster radius) and counted as a
   line, which turns towards the command's direction by at most the commanded distance divided by
